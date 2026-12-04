@@ -4,8 +4,8 @@ use crate::hass_mqtt::command_routes::{
     HUMIDIFIER_SET_MODE_ROUTE, HUMIDIFIER_SET_TARGET_ROUTE, LIGHT_COMMAND_ROUTE,
     LIGHT_SEGMENT_COMMAND_ROUTE, MUSIC_SENSITIVITY_CLEAR_ROUTE, MUSIC_SENSITIVITY_COMMAND_ROUTE,
     NUMBER_COMMAND_ROUTE, ONECLICK_ROUTE, PURGE_CACHES_ROUTE, REQUEST_PLATFORM_DATA_ROUTE,
-    SCENE_NEXT_ROUTE, SCENE_PREV_ROUTE, SET_MODE_SCENE_ROUTE, SET_MUSIC_PALETTE_ROUTE,
-    SET_TEMPERATURE_ROUTE, SET_WORK_MODE_ROUTE, SWITCH_COMMAND_ROUTE,
+    RICE_COOKER_PROGRAM_ROUTE, SCENE_NEXT_ROUTE, SCENE_PREV_ROUTE, SET_MODE_SCENE_ROUTE,
+    SET_MUSIC_PALETTE_ROUTE, SET_TEMPERATURE_ROUTE, SET_WORK_MODE_ROUTE, SWITCH_COMMAND_ROUTE,
 };
 use crate::hass_mqtt::enumerator::{enumerate_all_entites, enumerate_entities_for_device};
 use crate::hass_mqtt::humidifier::{mqtt_device_set_work_mode, mqtt_humidifier_set_target};
@@ -75,6 +75,7 @@ macro_rules! mqtt_routes {
             SET_MUSIC_PALETTE_ROUTE => mqtt_set_music_palette,
             FAN_SET_PERCENTAGE_ROUTE => crate::hass_mqtt::fan::mqtt_fan_set_percentage,
             FAN_COMMAND_ROUTE => crate::hass_mqtt::fan::mqtt_fan_command,
+            RICE_COOKER_PROGRAM_ROUTE => crate::hass_mqtt::select::mqtt_rice_cooker_set_program,
         }
     };
 }
@@ -1155,6 +1156,10 @@ mod tests {
             ("gv2mqtt/:id/set-music-palette", "mqtt_set_music_palette"),
             ("gv2mqtt/fan/:id/set-percentage", "mqtt_fan_set_percentage"),
             ("gv2mqtt/fan/:id/command", "mqtt_fan_command"),
+            (
+                "gv2mqtt/:id/set-cooker-program",
+                "mqtt_rice_cooker_set_program",
+            ),
         ];
 
         assert_eq!(MQTT_ROUTE_PAIRINGS.len(), EXPECTED.len());
@@ -1453,6 +1458,7 @@ mod tests {
             "gv2mqtt/AA:BB:CC:DD:EE:FF:11:22/set-temperature/manual/C",
             "gv2mqtt/AA:BB:CC:DD:EE:FF:11:22/set-mode-scene",
             "gv2mqtt/AA:BB:CC:DD:EE:FF:11:22/set-music-palette",
+            "gv2mqtt/AA:BB:CC:DD:EE:FF:11:22/set-cooker-program",
             "gv2mqtt/light/AABBCCDDEEFF1122/command",
             "gv2mqtt/light/AABBCCDDEEFF1122/command/3",
             "gv2mqtt/switch/AABBCCDDEEFF1122/command/powerSwitch",

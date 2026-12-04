@@ -7,7 +7,7 @@ use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::light::DeviceLight;
 use crate::hass_mqtt::number::{MusicSensitivityNumber, WorkModeNumber};
 use crate::hass_mqtt::scene::SceneConfig;
-use crate::hass_mqtt::select::{SceneModeSelect, WorkModeSelect};
+use crate::hass_mqtt::select::{RiceCookerProgramSelect, SceneModeSelect, WorkModeSelect};
 use crate::hass_mqtt::sensor::{
     CapabilitySensor, DeviceStatusDiagnostic, GlobalFixedDiagnostic, RiceCookerProgramSensor,
     RiceCookerSetTemperatureSensor, SceneInfoSensor,
@@ -199,14 +199,15 @@ pub async fn enumerate_entities_for_device(
     }
 
     // Rice cookers (H7180) never appear in the Platform API, so their
-    // read-only state sensors are declared from the quirk identity
-    // rather than from capability metadata. The values come from the
-    // device's account-topic reports; see the rice cooker codecs in
-    // ble.rs. No write controls: the command direction has never been
-    // captured.
+    // state sensors and program select are declared from the quirk
+    // identity rather than from capability metadata. The sensor values
+    // come from the device's account-topic reports; see the rice cooker
+    // codecs in ble.rs. The select writes a command inferred from those
+    // reports; see `rice_cooker_set_program_command`.
     if matches!(d.device_type(), DeviceType::Other(ref t) if t == "devices.types.rice_cooker") {
         entities.add(RiceCookerProgramSensor::new(d, state));
         entities.add(RiceCookerSetTemperatureSensor::new(d, state).await);
+        entities.add(RiceCookerProgramSelect::new(d, state)?);
     }
 
     if d.device_type() != DeviceType::Light {

@@ -224,9 +224,10 @@ impl PacketManager {
             g,
             b,
         ));
-        // H7180 rice cooker report frames. Decode-only: the write
-        // direction has never been captured, so no encoder exists and
-        // none is fabricated. See the type docs for the evidence trail.
+        // H7180 rice cooker report frames. Decode-only: these are device
+        // reports, so the codecs have no encoder. The one command sent to
+        // the cooker is built by `rice_cooker_set_program_command`. See
+        // the type docs for the evidence trail.
         all_codecs.push(PacketCodec::new(
             &["H7180"],
             NotifyRiceCookerActiveProgram::encode,
@@ -708,6 +709,44 @@ impl NotifyRiceCookerProgramParams {
         let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
         (1..=1440).contains(&value).then_some(value)
     }
+}
+
+/// Build the "set active program" command for an H7180.
+///
+/// Reports arrive as `AA 05 00 <program>`; Govee's protocol uses `0x33` as
+/// the WRITE prefix and `0xAA` as the REPORT prefix throughout this file
+/// (see `SetSceneCode`, which encodes `33 05 04 ..`), so the write mirror
+/// of that report is `33 05 00 <program>`. `finish` applies the same
+/// 20-byte padding and XOR checksum every other command uses.
+///
+/// Program 0 is the stop/cancel case: the appliance reports `program: 0`
+/// when a run ends naturally, so sending 0 asks it to return to standby.
+///
+/// This frame is inferred from the report format. It has not been seen in a
+/// capture of the Govee app issuing it.
+pub fn rice_cooker_set_program_command(program: u8) -> Base64HexBytes {
+    Base64HexBytes(HexBytes(finish(vec![0x33, 0x05, 0x00, program])))
+}
+
+/// Reverse of [`rice_cooker_program_name`], for turning a Home Assistant
+/// select option back into a program id. Returns `None` for anything not
+/// in the confirmed map so an unexpected option can never be sent to a
+/// heating appliance as a guessed opcode.
+pub fn rice_cooker_program_id(name: &str) -> Option<u8> {
+    match name {
+        "Standby" => Some(0),
+        "Rice" => Some(1),
+        "Saute" => Some(2),
+        "Steam" => Some(3),
+        "Slow Cook" => Some(4),
+        "DIY" => Some(5),
+        _ => None,
+    }
+}
+
+/// The options offered by the Home Assistant select, in program-id order.
+pub fn rice_cooker_program_options() -> Vec<String> {
+    (0..=5u8).map(rice_cooker_program_name).collect()
 }
 
 /// Human-readable name for an H7180 program id.
@@ -1262,6 +1301,38 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
             p.params[2] = 0x05;
             p.params[3] = 0xA1;
             assert_eq!(p.scheduled_finish_in_minutes(), None, "1441 is past a day");
+        }
+
+        /// `33 05 00 <program>`, zero-padded to 20 bytes and closed with the
+        /// XOR of the first 19, like every other `0x33` command.
+        #[test]
+        fn set_program_command_is_the_padded_checksummed_write_frame() {
+            for (program, checksum) in [(0u8, 0x36u8), (1, 0x37), (3, 0x35), (4, 0x32), (5, 0x33)] {
+                let mut frame = [0u8; 20];
+                frame[0] = 0x33;
+                frame[1] = 0x05;
+                frame[3] = program;
+                frame[19] = checksum;
+                assert_eq!(
+                    rice_cooker_set_program_command(program).base64(),
+                    vec![data_encoding::BASE64.encode(&frame)],
+                    "program {program}"
+                );
+            }
+        }
+
+        /// Only the names the select offers can become a command; anything
+        /// else is refused instead of being sent to a heating appliance.
+        #[test]
+        fn program_options_round_trip_and_anything_else_is_refused() {
+            let options = rice_cooker_program_options();
+            assert_eq!(options.len(), 6);
+            for (id, name) in options.iter().enumerate() {
+                assert_eq!(rice_cooker_program_id(name), Some(id as u8));
+            }
+            assert_eq!(rice_cooker_program_id("Program 9"), None);
+            assert_eq!(rice_cooker_program_id("rice"), None);
+            assert_eq!(rice_cooker_program_id(""), None);
         }
 
         #[test]
