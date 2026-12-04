@@ -32,3 +32,40 @@ exit 0
 test ble::test::rice_cooker::program_options_round_trip_and_anything_else_is_refused ... ok
 test ble::test::rice_cooker::set_program_command_is_the_padded_checksummed_write_frame ... ok
 test hass_mqtt::select::test::rice_cooker_select_command_topic_matches_the_registered_route ... ok
+
+== re-run after rebasing onto the H7180 sensors review fix 2026-12-04 ==
+The branch now sits on 7360f3b (the head of h7180-rice-cooker-sensors) instead of
+the commit before the sensors review fix. Run in a rust:latest container against
+the tree of commit 7a62859 (tree 96b3f0b44846).
+$ rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+== cargo build --all ==
+exit 0
+
+== cargo clippy --all -- -D warnings ==
+exit 0
+
+== cargo clippy --all --all-features -- -D warnings ==
+exit 0
+
+== cargo test --all -- --show-output ==
+test result: ok. 385 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.40s
+exit 0
+
+== cargo test --all --all-features -- --show-output ==
+test result: ok. 386 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.37s
+exit 0
+
+== cargo fmt --all -- --check ==
+exit 0
+
+== python3 -m unittest scripts/test_live_2fa.py ==
+exit 0
+
+== new and changed tests (cargo test --all, default features) ==
+test ble::test::rice_cooker::program_options_round_trip_and_anything_else_is_refused ... ok
+test ble::test::rice_cooker::set_program_command_is_the_padded_checksummed_write_frame ... ok
+test hass_mqtt::select::test::rice_cooker_select_command_topic_matches_the_registered_route ... ok
