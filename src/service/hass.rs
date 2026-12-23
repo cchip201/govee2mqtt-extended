@@ -10,6 +10,9 @@ use crate::lan_api::DeviceColor;
 use crate::opt_env_var;
 use crate::platform_api::{from_json, DeviceType};
 use crate::service::device::Device as ServiceDevice;
+use crate::service::mqtt_link::{
+    connect_to_broker, BrokerConnect, ConnectTiming, LinkWatch, LINK_DOWN_LIMIT,
+};
 use crate::service::state::StateHandle;
 use crate::temperature::TemperatureScale;
 use anyhow::Context;
@@ -21,7 +24,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 const HASS_REGISTER_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(15);
 const MUSIC_PALETTE_ENV_VAR: &str = "GOVEE_MUSIC_PALETTE";
@@ -919,7 +921,11 @@ async fn run_mqtt_loop(
     // events while a state mutation temporarily owns that mutex.
     let dispatch_scheduler = start_mqtt_dispatch_scheduler(state.clone());
 
-    while let Ok(event) = subscriber.recv().await {
+    // Ends the loop with an error when the broker stays away: libmosquitto's own
+    // reconnect can wait on a silent broker forever, and its loop thread ends on a
+    // protocol error. The Supervisor then restarts the add-on.
+    let mut link_watch = LinkWatch::new(LINK_DOWN_LIMIT);
+    while let Some(event) = link_watch.next_event(&subscriber).await? {
         match event {
             Event::Message(msg) => {
                 let router = router.clone();
@@ -958,11 +964,6 @@ pub async fn spawn_hass_integration(
     state: StateHandle,
     args: &HassArguments,
 ) -> anyhow::Result<()> {
-    let client = Client::with_id(
-        &format!("govee2mqtt/{}", uuid::Uuid::new_v4().simple()),
-        true,
-    )?;
-
     state.set_temperature_scale(args.temperature_scale()?).await;
 
     let mqtt_host = args.mqtt_host()?;
@@ -970,43 +971,25 @@ pub async fn spawn_hass_integration(
     let mqtt_password = args.mqtt_password()?;
     let mqtt_port = args.mqtt_port()?;
 
-    client.set_last_will(availability_topic(), "offline", QoS::AtMostOnce, false)?;
-
     if mqtt_username.is_some() != mqtt_password.is_some() {
         log::error!(
             "MQTT username and password either both need to be set, or both need to be unset"
         );
     }
-    client.set_username_and_password(mqtt_username.as_deref(), mqtt_password.as_deref())?;
 
-    let mut connected = false;
-    for _ in 0..30 {
-        log::info!("Attempting connection to mqtt broker {mqtt_host}:{mqtt_port}...");
-        match client
-            .connect(
-                &mqtt_host,
-                mqtt_port.into(),
-                Duration::from_secs(120),
-                args.mqtt_bind_address.as_deref(),
-            )
-            .await
-        {
-            Ok(status) => {
-                log::info!("Connected to mqtt broker {mqtt_host}:{mqtt_port}, status={status}");
-                connected = true;
-                break;
-            }
-            Err(err) => {
-                log::error!("Failed to connect to mqtt broker {mqtt_host}:{mqtt_port}: {err:#}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        }
-    }
-
-    anyhow::ensure!(
-        connected,
-        "Failed to connect to mqtt broker after several attempts"
-    );
+    let client_id = format!("govee2mqtt/{}", uuid::Uuid::new_v4().simple());
+    let will_topic = availability_topic();
+    let client = connect_to_broker(&BrokerConnect {
+        host: &mqtt_host,
+        port: mqtt_port,
+        username: mqtt_username.as_deref(),
+        password: mqtt_password.as_deref(),
+        bind_address: args.mqtt_bind_address.as_deref(),
+        client_id: &client_id,
+        will_topic: &will_topic,
+        timing: ConnectTiming::default(),
+    })
+    .await?;
 
     let subscriber = client.subscriber().expect("to own the subscriber");
 
@@ -1060,6 +1043,7 @@ mod tests {
     use crate::platform_api::{
         DeviceCapability, DeviceCapabilityKind, DeviceParameters, EnumOption,
     };
+    use std::time::Duration;
 
     #[test]
     fn test_camel_case_ascii() {
