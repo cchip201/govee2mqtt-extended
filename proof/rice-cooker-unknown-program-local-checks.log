@@ -1,5 +1,5 @@
 == rice cooker: unknown program publishes nothing — local checks 2026-11-20 ==
-Run in a rust:latest container on docker-dev against the tree of this commit
+Run in a rust:latest container against the tree of this commit
 (src/hass_mqtt/sensor.rs sha256 8810d5e1046d6c42...90c9).
 $ rustc --version
 rustc 1.100.0 (0ef1bc386 2026-11-09)
