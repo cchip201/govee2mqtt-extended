@@ -6,9 +6,9 @@ When Govee2MQTT starts, it creates a special device called **"Govee to MQTT"**
 in Home Assistant (under the MQTT integration in Settings → Devices & Services).
 This is the bridge itself — not one of your Govee devices. It contains:
 
-- A **"Purge Caches"** button — forces Govee2MQTT to re-fetch device data from Govee's servers. Use this after adding new Tap-to-Run shortcuts or if devices seem stale.
+- A **"Purge Caches"** button — forces Govee2MQTT to re-fetch device data from Govee's servers. Use this after adding new Tap-to-Run shortcuts or if devices seem stale. It also drops the saved Govee login, so the bridge signs in again right away. On accounts with two-factor login, Govee can refuse that sign-in until you enter a code; the bridge then asks Govee to email one, which makes any earlier code invalid. If an email arrives, put the newest code in `govee_2fa_code` and restart (steps 2 and 3 of the [2FA steps](CONFIG.md#two-factor-authentication-2fa)), and don't press Purge Caches again until the bridge has restarted with it. Tap-to-Run scenes can't load until five minutes after the failed sign-in; if a new shortcut is still missing after your restart, restart again once those five minutes have passed.
 - A **"Version"** sensor — shows which version of Govee2MQTT is running.
-- **Tap-to-Run** scenes — if you've set up shortcuts in the Govee Home app, they appear here as Scene entities.
+- **Tap-to-Run** scenes — if you've set up shortcuts in the Govee Home app, they appear here as Scene entities. Tap-to-Run uses the Govee account login (email and password). If Govee's login fails while the bridge is running, the scenes you already had keep working. If you press Purge Caches while the login is failing, the scenes stop working until the login works again: they may stay listed, but pressing one does nothing, and the add-on log shows the failure. A failed attempt is retried at most once every five minutes. Once the login works, listed scenes work again after those five minutes; to bring back scenes that are missing, restart Home Assistant or the bridge after that.
 
 ## What is MQTT?
 
@@ -44,7 +44,8 @@ in Home Assistant:
 1. Open the **Govee Home** app and create a **Tap-to-Run** shortcut or a
    saved **Snapshot** that activates the desired video effect.
 2. In Home Assistant, go to the **"Govee to MQTT"** device in the MQTT
-   integration and click **"Purge Caches"**.
+   integration and click **"Purge Caches"**. On an account with two-factor
+   login, read the Purge Caches note above first.
 
 After purging:
 * **Tap-to-Run** shortcuts appear as Scene entities in Home Assistant.
@@ -52,16 +53,44 @@ After purging:
 
 ### TV backlights with a camera (video / "DreamView" mode)
 
-A TV backlight that advertises the `dreamViewToggle` capability gets a
-**Dream View Toggle** switch. Govee's cloud rejects that toggle on some of
-these devices (the H605C answers `400 The device does not has DreamView`),
-so the bridge does not send it to the Platform API: switching **on** sends
-the BLE-style video-mode frame (`33 05 00 01 00 64`: whole screen, movie
-style, full saturation) through `ptReal`, over the LAN when the device
-answers there and otherwise over the AWS IoT session; switching **off**
-writes the last known colour back, because the protocol has no video-off
-opcode. The switch state is the bridge's own record (Govee reports nothing
-for it) and reads *unknown* until the bridge has sent one.
+The bridge uses the [Govee API key](CONFIG.md) (`GOVEE_API_KEY`) to discover
+which backlights advertise `dreamViewToggle`. Those backlights get a
+**Dream View Toggle** switch. For most models the bridge sends the toggle to
+the Platform API, as it does for any other toggle, and shows the state the
+Platform API reports.
+
+The **H605C** is the exception. Govee's cloud answers the toggle on it with
+`400 The device does not has DreamView`, so for that model the bridge drives
+the camera sync itself:
+
+* Switching **on** sends the video-mode frame (`33 05 00 01 00 64`: whole
+  screen, movie style, full saturation) as a `ptReal` command through the AWS
+  IoT session. That needs the Govee account login (`GOVEE_EMAIL` and
+  `GOVEE_PASSWORD`). Without the login, or when the account has no entry for
+  the device, the command fails with an error and nothing is sent. The frame
+  does not go over the LAN even when the device answers there: nobody has
+  seen it work that way, and a LAN command gets no reply, so a strip that
+  ignored it would still show the switch as on.
+* Switching **off** restores the last known colour or colour temperature.
+  Without a saved colour it uses 6500 K white. If the light was off, the
+  bridge then tries to turn it off again.
+  It uses whichever route the device's colour commands use (LAN, AWS IoT or
+  the Platform API), so it can still send a colour even if switching on
+  failed. If the LAN colour request times out, you can try **off** again.
+  Once the bridge has recorded Dream View as off, it ignores further off
+  commands.
+* The switch shows what the bridge last commanded, not something the device
+  confirmed (Govee reports nothing for it). It reads *unknown* until the
+  bridge has sent one.
+* After a bridge restart the record is unknown, so switching off writes the
+  colour: it may briefly light a strip that was off, or leave it on when the
+  bridge does not know its power state.
+* The switch does not track sync started in the Govee app. A colour, colour
+  temperature or scene command ends sync. If the switch was on, it changes
+  to off. An unknown switch stays unknown.
+* A brightness or scene command that switches a light on, followed at once by
+  Dream View on and off, can switch the light off again. That timing limit is
+  tracked in #79.
 
 ## My devices appear greyed out / unavailable in Home Assistant
 
@@ -71,7 +100,8 @@ via MQTT. To troubleshoot:
 1. Check the **Home Assistant logs** for entries mentioning `gv2mqtt` or
    `mqtt` — these often explain the root cause.
 2. Try deleting the affected device(s) from the MQTT integration, then
-   clicking **"Purge Caches"** on the "Govee to MQTT" device.
+   clicking **"Purge Caches"** on the "Govee to MQTT" device. On an account
+   with two-factor login, read the Purge Caches note above first.
 
 If the issue persists, please [file an issue](https://github.com/wez/govee2mqtt/issues)
 with the relevant log entries.

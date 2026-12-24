@@ -1,9 +1,14 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::command_routes::{
+    instantiate_route, SET_COOKER_PROGRAM_ROUTE, SET_MODE_SCENE_ROUTE, SET_WORK_MODE_ROUTE,
+};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
 use crate::hass_mqtt::work_mode::ParsedWorkMode;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, topic_safe_id, HassClient, IdParameter};
-use crate::service::state::StateHandle;
+use crate::service::state::{Dispatch, StateHandle};
 use anyhow::Context;
 use mosquitto_rs::router::{Params, Payload, State};
 use serde::Serialize;
@@ -14,7 +19,7 @@ pub struct SelectConfig {
     #[serde(flatten)]
     pub base: EntityConfig,
 
-    pub command_topic: String,
+    pub command_topic: crate::hass_mqtt::command_routes::CommandTopic,
     pub options: Vec<String>,
     pub state_topic: String,
 }
@@ -38,12 +43,13 @@ pub struct RiceCookerProgramSelect {
 }
 
 impl RiceCookerProgramSelect {
-    pub fn new(device: &ServiceDevice, state: &StateHandle) -> Self {
-        let command_topic = format!("gv2mqtt/{id}/set-cooker-program", id = topic_safe_id(device));
-        let state_topic = format!("gv2mqtt/{id}/notify-cooker-program", id = topic_safe_id(device));
-        let unique_id = format!("gv2mqtt-{id}-cookerProgram", id = topic_safe_id(device));
+    pub fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Self> {
+        let id = topic_safe_id(device);
+        let command_topic = instantiate_route(SET_COOKER_PROGRAM_ROUTE, &[("id", &id)])?;
+        let state_topic = format!("gv2mqtt/{id}/notify-cooker-program");
+        let unique_id = format!("gv2mqtt-{id}-cookerProgram");
 
-        Self {
+        Ok(Self {
             select: SelectConfig {
                 base: EntityConfig {
                     availability_topic: availability_topic(),
@@ -61,19 +67,26 @@ impl RiceCookerProgramSelect {
             },
             device_id: device.id.to_string(),
             state: state.clone(),
-        }
+        })
     }
 }
 
 #[async_trait::async_trait]
 impl EntityInstance for RiceCookerProgramSelect {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("select", &self.select.base, &self.select)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.select.publish(state, client).await
     }
 
     async fn notify_state(&self, client: &HassClient) -> anyhow::Result<()> {
         let Some(device) = self.state.device_by_id(&self.device_id).await else {
-            log::warn!("Device {} not found in state, skipping notify", self.device_id);
+            log::warn!(
+                "Device {} not found in state, skipping notify",
+                self.device_id
+            );
             return Ok(());
         };
         if let Some(program) = device.rice_cooker_program {
@@ -108,7 +121,11 @@ pub async fn mqtt_rice_cooker_set_program(
         .undoc_device_info
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("no undoc device info for {device}"))?;
-    iot.send_real(&info.entry, command.base64()).await?;
+    // Not a light: there is no pending power-off to supersede, so the send is untracked.
+    Dispatch::Untracked
+        .bind(&iot)
+        .send_real(&info.entry, command.base64())
+        .await?;
     Ok(())
 }
 
@@ -119,13 +136,18 @@ pub struct WorkModeSelect {
 }
 
 impl WorkModeSelect {
-    pub fn new(device: &ServiceDevice, work_modes: &ParsedWorkMode, state: &StateHandle) -> Self {
-        let command_topic = format!("gv2mqtt/{id}/set-work-mode", id = topic_safe_id(device),);
-        let state_topic = format!("gv2mqtt/{id}/notify-work-mode", id = topic_safe_id(device));
+    pub fn new(
+        device: &ServiceDevice,
+        work_modes: &ParsedWorkMode,
+        state: &StateHandle,
+    ) -> anyhow::Result<Self> {
+        let id = topic_safe_id(device);
+        let command_topic = instantiate_route(SET_WORK_MODE_ROUTE, &[("id", &id)])?;
+        let state_topic = format!("gv2mqtt/{id}/notify-work-mode");
         let availability_topic = availability_topic();
-        let unique_id = format!("gv2mqtt-{id}-workMode", id = topic_safe_id(device),);
+        let unique_id = format!("gv2mqtt-{id}-workMode");
 
-        Self {
+        Ok(Self {
             select: SelectConfig {
                 base: EntityConfig {
                     availability_topic,
@@ -143,12 +165,16 @@ impl WorkModeSelect {
             },
             device_id: device.id.to_string(),
             state: state.clone(),
-        }
+        })
     }
 }
 
 #[async_trait::async_trait]
 impl EntityInstance for WorkModeSelect {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("select", &self.select.base, &self.select)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.select.publish(state, client).await
     }
@@ -196,15 +222,28 @@ pub struct SceneModeSelect {
 
 impl SceneModeSelect {
     pub async fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Option<Self>> {
-        let scenes = state.device_list_scenes(device).await?;
+        Self::with_scene_fetch(device, state, true).await
+    }
+
+    pub(crate) async fn with_scene_fetch(
+        device: &ServiceDevice,
+        state: &StateHandle,
+        fetch_scenes: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let scenes = if fetch_scenes {
+            state.device_list_scenes(device).await?
+        } else {
+            device.cached_scene_names()
+        };
         if scenes.is_empty() {
             return Ok(None);
         }
 
-        let command_topic = format!("gv2mqtt/{id}/set-mode-scene", id = topic_safe_id(device));
-        let state_topic = format!("gv2mqtt/{id}/notify-mode-scene", id = topic_safe_id(device));
+        let id = topic_safe_id(device);
+        let command_topic = instantiate_route(SET_MODE_SCENE_ROUTE, &[("id", &id)])?;
+        let state_topic = format!("gv2mqtt/{id}/notify-mode-scene");
         let availability_topic = availability_topic();
-        let unique_id = format!("gv2mqtt-{id}-mode-scene", id = topic_safe_id(device));
+        let unique_id = format!("gv2mqtt-{id}-mode-scene");
 
         Ok(Some(Self {
             select: SelectConfig {
@@ -230,6 +269,10 @@ impl SceneModeSelect {
 
 #[async_trait::async_trait]
 impl EntityInstance for SceneModeSelect {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("select", &self.select.base, &self.select)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.select.publish(state, client).await
     }
@@ -261,7 +304,7 @@ pub async fn mqtt_set_mode_scene(
     Params(IdParameter { id }): Params<IdParameter>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    let device = state.resolve_device_for_control(&id).await?;
+    let device = state.coordinate_device_control(&id).await?;
 
     state
         .device_set_scene(&device, &scene)
@@ -269,4 +312,73 @@ pub async fn mqtt_set_mode_scene(
         .context("mqtt_set_mode_scene: state.device_set_scene")?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::service::state::{SceneCatalogCache, SceneCatalogCategory, SceneCatalogEntry};
+
+    // H9999 is deliberately absent from the quirk table (see
+    // hass_mqtt::enumerator's tests), so this fixture exercises only the
+    // route-substitution logic, not quirk-derived behavior.
+    const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
+    const SKU: &str = "H9999";
+
+    fn test_device() -> ServiceDevice {
+        ServiceDevice::new(SKU, DEVICE_ID)
+    }
+
+    fn empty_state() -> StateHandle {
+        std::sync::Arc::new(crate::service::state::State::new())
+    }
+
+    /// `hass.rs` only subscribes to `SET_WORK_MODE_ROUTE`.
+    #[test]
+    fn work_mode_select_command_topic_matches_the_registered_route() {
+        let device = test_device();
+        let work_modes = ParsedWorkMode::default();
+        let select = WorkModeSelect::new(&device, &work_modes, &empty_state())
+            .expect("a device with no work modes still builds a select");
+
+        let id = topic_safe_id(&device);
+        assert_eq!(
+            select.select.command_topic.as_str(),
+            format!("gv2mqtt/{id}/set-work-mode")
+        );
+    }
+
+    /// `hass.rs` only subscribes to `SET_MODE_SCENE_ROUTE`. Uses the same
+    /// cached-scene-catalog fixture as `hass_mqtt::enumerator`'s tests so no
+    /// test ever reaches out to the Govee API.
+    #[tokio::test]
+    async fn scene_mode_select_command_topic_matches_the_registered_route() {
+        let device = test_device();
+        let state = empty_state();
+        {
+            let mut canonical = state.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![SceneCatalogCategory {
+                    name: "Favorites".to_string(),
+                    scenes: vec![SceneCatalogEntry {
+                        name: "Sunset".to_string(),
+                        icon_urls: vec![],
+                        hint: None,
+                    }],
+                }],
+            });
+        }
+
+        let select = SceneModeSelect::new(&device, &state)
+            .await
+            .expect("scene lookup must not fail")
+            .expect("a non-empty scene catalog must build a select");
+
+        let id = topic_safe_id(&device);
+        assert_eq!(
+            select.select.command_topic.as_str(),
+            format!("gv2mqtt/{id}/set-mode-scene")
+        );
+    }
 }

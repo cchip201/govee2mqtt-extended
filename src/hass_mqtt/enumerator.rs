@@ -1,6 +1,7 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
 use crate::hass_mqtt::button::ButtonConfig;
 use crate::hass_mqtt::climate::TargetTemperatureEntity;
+use crate::hass_mqtt::fan::Fan;
 use crate::hass_mqtt::humidifier::Humidifier;
 use crate::hass_mqtt::instance::EntityList;
 use crate::hass_mqtt::light::DeviceLight;
@@ -18,10 +19,12 @@ use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{availability_topic, oneclick_topic, purge_cache_topic};
 use crate::service::state::StateHandle;
 use crate::version_info::govee_version;
+#[cfg(test)]
 use anyhow::Context;
 
 use uuid::Uuid;
 
+#[cfg(test)]
 pub async fn enumerate_all_entites(state: &StateHandle) -> anyhow::Result<EntityList> {
     let mut entities = EntityList::new();
 
@@ -31,24 +34,40 @@ pub async fn enumerate_all_entites(state: &StateHandle) -> anyhow::Result<Entity
     let devices = state.devices().await;
 
     for d in &devices {
-        enumerate_entities_for_device(d, state, &mut entities)
+        // Isolate one device's enumeration failure from the rest: a single
+        // malformed capability (for example an empty `instance` name from
+        // the Platform API, rejected by `instantiate_route`) must not take
+        // every other device's entities down with it. Build into a scratch
+        // list and merge only on success, so a failure partway through a
+        // device's entities doesn't leave a partial set behind for it.
+        let mut device_entities = EntityList::new();
+        match enumerate_entities_for_device(d, state, &mut device_entities)
             .await
-            .with_context(|| format!("Config::for_device({d})"))?;
+            .with_context(|| format!("Config::for_device({d})"))
+        {
+            Ok(()) => entities.extend(device_entities),
+            Err(err) => log::error!("Skipping entities for device {d}: {err:#}"),
+        }
     }
 
     Ok(entities)
 }
 
-async fn enumerate_global_entities(
+pub(crate) async fn enumerate_global_entities(
     _state: &StateHandle,
     entities: &mut EntityList,
 ) -> anyhow::Result<()> {
     entities.add(GlobalFixedDiagnostic::new("Version", govee_version()));
-    entities.add(ButtonConfig::new("Purge Caches", purge_cache_topic()));
+    entities.add(ButtonConfig::new("Purge Caches", purge_cache_topic()?));
     Ok(())
 }
 
-async fn enumerate_scenes(state: &StateHandle, entities: &mut EntityList) -> anyhow::Result<()> {
+/// Add one-click scenes. A failed cloud fetch marks the list incomplete so
+/// discovery keeps the scenes that were already published.
+pub(crate) async fn enumerate_scenes(
+    state: &StateHandle,
+    entities: &mut EntityList,
+) -> anyhow::Result<()> {
     if let Some(undoc) = state.get_undoc_client().await {
         match undoc.parse_one_clicks().await {
             Ok(items) => {
@@ -68,13 +87,14 @@ async fn enumerate_scenes(state: &StateHandle, entities: &mut EntityList) -> any
                             device_class: None,
                             icon: None,
                         },
-                        command_topic: oneclick_topic(),
+                        command_topic: oneclick_topic()?,
                         payload_on: oc.name,
                     });
                 }
             }
             Err(err) => {
                 log::warn!("Failed to parse one-clicks: {err:#}");
+                entities.mark_incomplete();
             }
         }
     }
@@ -90,15 +110,27 @@ async fn entities_for_work_mode(
 ) -> anyhow::Result<()> {
     let mut work_modes = ParsedWorkMode::with_capability(cap)?;
     work_modes.adjust_for_device(&d.sku);
+    // Values whose mode name could not be matched leave out the speed or
+    // preset controls built from them. That is not the device losing them,
+    // so the list is incomplete and the published ones are kept.
+    if work_modes.lost_nested_values() {
+        entities.mark_incomplete();
+    }
 
     let quirk = d.resolve_quirk();
 
     for work_mode in work_modes.modes.values() {
+        // A mode or preset with a non-integer value is malformed metadata,
+        // not a removed control, so the list is incomplete and anything
+        // published from it is kept.
         let Some(mode_num) = work_mode.value.as_i64() else {
+            entities.mark_incomplete();
+            log::warn!(
+                "Skipping work mode with a non-integer value: {}",
+                work_mode.name
+            );
             continue;
         };
-
-        let range = work_mode.contiguous_value_range();
 
         let show_as_preset = work_mode.should_show_as_preset()
             || quirk
@@ -114,35 +146,61 @@ async fn entities_for_work_mode(
                     &work_mode.name,
                     mode_num,
                     work_mode.default_value(),
-                ));
+                )?);
             } else {
                 for value in &work_mode.values {
-                    if let Some(mode_value) = value.value.as_i64() {
-                        entities.add(ButtonConfig::activate_work_mode_preset(
-                            d,
-                            &value.computed_label,
-                            &work_mode.name,
-                            mode_num,
-                            mode_value,
-                        ));
-                    }
+                    let Some(mode_value) = value.value.as_i64() else {
+                        entities.mark_incomplete();
+                        log::warn!(
+                            "Skipping preset with a non-integer value: {} {}",
+                            work_mode.name,
+                            value.computed_label
+                        );
+                        continue;
+                    };
+                    entities.add(ButtonConfig::activate_work_mode_preset(
+                        d,
+                        &value.computed_label,
+                        &work_mode.name,
+                        mode_num,
+                        mode_value,
+                    )?);
                 }
             }
         } else {
+            // A skipped number may have been published before, so the list
+            // is incomplete and the published one is kept.
+            let Some(range) = work_mode.numeric_value_bounds() else {
+                entities.mark_incomplete();
+                log::warn!(
+                    "Skipping work-mode number with invalid numeric bounds: {}",
+                    work_mode.name
+                );
+                continue;
+            };
             let label = work_mode.label().to_string();
 
-            entities.add(WorkModeNumber::new(
+            match WorkModeNumber::new(
                 d,
                 state,
                 label,
                 &work_mode.name,
                 work_mode.value.clone(),
-                range,
-            ));
+                Some(range),
+            ) {
+                Ok(number) => entities.add(number),
+                Err(error) => {
+                    entities.mark_incomplete();
+                    log::warn!(
+                        "Skipping invalid work-mode number {}: {error:#}",
+                        work_mode.name
+                    )
+                }
+            }
         }
     }
 
-    entities.add(WorkModeSelect::new(d, &work_modes, state));
+    entities.add(WorkModeSelect::new(d, &work_modes, state)?);
 
     Ok(())
 }
@@ -152,22 +210,82 @@ pub async fn enumerate_entities_for_device(
     state: &StateHandle,
     entities: &mut EntityList,
 ) -> anyhow::Result<()> {
+    // Removal of a control waits for a later device list than this one.
+    entities.set_device_list_refresh(d.http_device_list_fetched_at_ms);
+    enumerate_device_entities(d, state, entities, true).await
+}
+
+pub(crate) async fn enumerate_command_entities_for_device(
+    d: &ServiceDevice,
+    state: &StateHandle,
+    entities: &mut EntityList,
+) -> anyhow::Result<()> {
+    enumerate_device_entities(d, state, entities, false).await
+}
+
+async fn enumerate_device_entities(
+    d: &ServiceDevice,
+    state: &StateHandle,
+    entities: &mut EntityList,
+    fetch_scenes: bool,
+) -> anyhow::Result<()> {
     if !d.is_controllable() {
+        // Controllability comes from cloud metadata that can be briefly
+        // missing; keep any published entities rather than removing them all.
+        entities.mark_incomplete();
         return Ok(());
     }
 
     entities.add(DeviceStatusDiagnostic::new(d, state));
-    entities.add(ButtonConfig::request_platform_data_for_device(d));
+    entities.add(ButtonConfig::request_platform_data_for_device(d)?);
 
     // Add scene cycling buttons for devices that support scenes
     if d.supports_rgb() || d.get_color_temperature_range().is_some() {
-        entities.add(ButtonConfig::scene_next_for_device(d));
-        entities.add(ButtonConfig::scene_prev_for_device(d));
+        entities.add(ButtonConfig::scene_next_for_device(d)?);
+        entities.add(ButtonConfig::scene_prev_for_device(d)?);
         entities.add(SceneInfoSensor::new(d, state));
     }
 
     if d.supports_rgb() || d.get_color_temperature_range().is_some() || d.supports_brightness() {
-        entities.add(DeviceLight::for_device(d, state, None).await?);
+        let light = if fetch_scenes {
+            DeviceLight::for_device(d, state, None).await
+        } else {
+            DeviceLight::for_device_with_scene_fetch(d, state, None, false).await
+        };
+        let light = light?;
+        // A light or appliance nightlight whose scene list is unavailable
+        // keeps its published config, effects included, but still reports
+        // its state. A forced registration announces it without effects.
+        if light.effects_unavailable {
+            entities.add_state_only(light);
+        } else {
+            entities.add(light);
+        }
+    }
+
+    // A fan or purifier gets a native `fan.*` entity. Additive: the switch,
+    // work-mode buttons and select all still appear, because users automate
+    // against them today (upstream wez/govee2mqtt#283).
+    if matches!(d.device_type(), DeviceType::Fan | DeviceType::AirPurifier) {
+        if let Some(fan) = Fan::new(d, state).await? {
+            // A work-mode capability that fails to parse, or whose speed
+            // values match no mode name, builds a fan without its speed and
+            // preset controls. Publishing that over the full config would
+            // remove them, so keep the published config and send only state
+            // until the metadata parses again. A fan Home Assistant never saw
+            // still gets this config once.
+            let has_work_mode = d
+                .http_device_info
+                .as_ref()
+                .is_some_and(|info| info.capability_by_instance("workMode").is_some());
+            let degraded = has_work_mode
+                && ParsedWorkMode::with_device(d).map_or(true, |modes| modes.lost_nested_values());
+            if degraded {
+                entities.add_state_only(fan);
+            } else {
+                entities.add(fan);
+            }
+        }
     }
 
     if matches!(
@@ -183,15 +301,32 @@ pub async fn enumerate_entities_for_device(
     // device's account-topic reports; see the rice cooker codecs in
     // ble.rs. No write controls: the command direction has never been
     // captured.
-    if matches!(d.device_type(), DeviceType::Other(ref t) if t == "devices.types.rice_cooker") {
+    let is_rice_cooker =
+        matches!(d.device_type(), DeviceType::Other(ref t) if t == "devices.types.rice_cooker");
+    if is_rice_cooker {
         entities.add(RiceCookerProgramSensor::new(d, state));
         entities.add(RiceCookerSetTemperatureSensor::new(d, state).await);
-        entities.add(RiceCookerProgramSelect::new(d, state));
+        entities.add(RiceCookerProgramSelect::new(d, state)?);
     }
 
-    if d.device_type() != DeviceType::Light {
-        if let Some(scenes) = SceneModeSelect::new(d, state).await? {
-            entities.add(scenes);
+    // A rice cooker has no light effects, so it skips the scene lookup: a
+    // cold cache would otherwise block each of its reports on a request to
+    // Govee's light-effect service.
+    if d.device_type() != DeviceType::Light && !is_rice_cooker {
+        let scenes = if fetch_scenes {
+            SceneModeSelect::new(d, state).await
+        } else {
+            SceneModeSelect::with_scene_fetch(d, state, false).await
+        };
+        match scenes {
+            Ok(Some(scenes)) => entities.add(scenes),
+            Ok(None) => {}
+            // A failed scene lookup must not cost the device its other
+            // entities or their state updates; keep the published select.
+            Err(err) => {
+                entities.mark_incomplete();
+                log::warn!("Scene list for {d} is unavailable: {err:#}");
+            }
         }
     }
 
@@ -212,11 +347,11 @@ pub async fn enumerate_entities_for_device(
                     // the Platform API (the `with_broken_platform` quirks) take
                     // the LAN path, which cannot carry sensitivity — publishing
                     // the entity there would echo a value that never applies.
-                    entities.add(MusicSensitivityNumber::new(d, state));
+                    entities.add(MusicSensitivityNumber::new(d, state)?);
                     // Paired with the slider, under the same guard: HA cannot
                     // return a number to "unknown" on its own, so the button is
                     // the only way back to the Platform API default.
-                    entities.add(ButtonConfig::clear_music_sensitivity_for_device(d));
+                    entities.add(ButtonConfig::clear_music_sensitivity_for_device(d)?);
                 }
 
                 DeviceCapabilityKind::ColorSetting
@@ -229,7 +364,23 @@ pub async fn enumerate_entities_for_device(
                 DeviceCapabilityKind::Range if cap.instance == "brightness" => {}
                 DeviceCapabilityKind::Range if cap.instance == "humidity" => {}
                 DeviceCapabilityKind::WorkMode => {
-                    entities_for_work_mode(d, state, cap, entities).await?;
+                    // Isolated, not propagated. `Fan::new` promises a device
+                    // with unparseable work-mode metadata still gets its power
+                    // switch, sensors and an on/off-only fan -- but that
+                    // promise was hollow while this `?` aborted the whole
+                    // device's enumeration two arms later, discarding the
+                    // entity list built for the device.
+                    //
+                    // Same isolation the per-device loop already applies, one
+                    // level down: one malformed capability costs its own
+                    // entities, not the device's.
+                    if let Err(err) = entities_for_work_mode(d, state, cap, entities).await {
+                        entities.mark_incomplete();
+                        log::error!(
+                            "Skipping work-mode entities for {d}: {err:#}. The \
+                             device keeps its other entities."
+                        );
+                    }
                 }
 
                 DeviceCapabilityKind::Property => {
@@ -251,7 +402,11 @@ pub async fn enumerate_entities_for_device(
 
         if let Some(segments) = info.supports_segmented_rgb() {
             for n in segments {
-                entities.add(DeviceLight::for_device(d, state, Some(n)).await?);
+                entities.add(if fetch_scenes {
+                    DeviceLight::for_device(d, state, Some(n)).await?
+                } else {
+                    DeviceLight::for_device_with_scene_fetch(d, state, Some(n), false).await?
+                });
             }
         }
     }
@@ -262,10 +417,291 @@ pub async fn enumerate_entities_for_device(
 mod test {
     use super::*;
     use crate::platform_api::{DeviceParameters, HttpDeviceInfo};
-    use crate::service::state::{SceneCatalogCache, State};
+    use crate::service::state::{
+        SceneCatalogCache, SceneCatalogCategory, SceneCatalogEntry, State,
+    };
     use std::sync::Arc;
 
     const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
+
+    #[tokio::test]
+    async fn failed_scene_lookup_keeps_the_device_and_marks_the_list_incomplete() {
+        let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+        fixture.fail_platform_refresh().await;
+        fixture.info.device_type = DeviceType::AirPurifier;
+        // An RGB nightlight, whose effect list comes from the same lookup.
+        fixture.info.capabilities.push(DeviceCapability {
+            kind: crate::platform_api::DeviceCapabilityKind::ColorSetting,
+            instance: "colorRgb".to_string(),
+            parameters: None,
+            alarm_type: None,
+            event_state: None,
+        });
+        let state: StateHandle = Arc::new(State::new());
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("a scene lookup failure must not fail the device");
+        assert!(entities.len() > 0, "the device keeps its other entities");
+        assert!(
+            !entities.is_complete(),
+            "the published scene select and nightlight must not be removed"
+        );
+        // The nightlight keeps reporting state but is not republished with
+        // an emptied effect list.
+        assert_eq!(
+            entities.state_only_len(),
+            1,
+            "the nightlight still reports state"
+        );
+        let payloads = entities.discovery_payloads().unwrap();
+        assert!(
+            !payloads
+                .iter()
+                .any(|payload| payload.get("supported_color_modes").is_some()),
+            "no light config with an emptied effect list goes out"
+        );
+    }
+
+    /// The unique ids of the scene selects published for `device` when its
+    /// cached scene catalog holds one scene, so no request leaves the test.
+    async fn scene_select_ids(device: &ServiceDevice) -> Vec<String> {
+        let state: StateHandle = Arc::new(State::new());
+        {
+            let mut canonical = state.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![SceneCatalogCategory {
+                    name: "All".to_string(),
+                    scenes: vec![SceneCatalogEntry {
+                        name: "Sunrise".to_string(),
+                        icon_urls: vec![],
+                        hint: None,
+                    }],
+                }],
+            });
+        }
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(device, &state, &mut entities)
+            .await
+            .expect("enumeration must not fail");
+        entities
+            .discovery_payloads()
+            .unwrap()
+            .iter()
+            .filter_map(|payload| payload["unique_id"].as_str())
+            .filter(|id| id.ends_with("-mode-scene"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A rice cooker has no light effects. Every report it sends reaches the
+    /// enumerator, so a scene lookup there would put a request to Govee's
+    /// light-effect service in front of each report whenever the scene cache
+    /// is cold. The cached scene below stands in for that lookup.
+    #[tokio::test]
+    async fn a_rice_cooker_does_not_look_up_scenes() {
+        let cooker = ServiceDevice::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+        assert_eq!(
+            scene_select_ids(&cooker).await,
+            Vec::<String>::new(),
+            "a rice cooker must not get a scene select"
+        );
+    }
+
+    /// The control for the test above: the same catalog gives another
+    /// non-light device its scene select, so the rice cooker result comes
+    /// from the exclusion and not from the way the catalog is seeded.
+    #[tokio::test]
+    async fn a_kettle_still_gets_its_scene_select() {
+        let kettle = ServiceDevice::new("H7170", "16:03:AA:BB:CC:DD:EE:00");
+        assert_eq!(scene_select_ids(&kettle).await.len(), 1);
+    }
+
+    /// The exclusion removes the scene lookup and nothing else: both cooker
+    /// sensors are still published.
+    #[tokio::test]
+    async fn a_rice_cooker_still_publishes_its_two_sensors() {
+        let cooker = ServiceDevice::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&cooker, &state, &mut entities)
+            .await
+            .expect("enumeration must not fail");
+        assert!(entities.is_complete());
+        let names: Vec<String> = entities
+            .discovery_payloads()
+            .unwrap()
+            .iter()
+            .filter_map(|payload| payload["name"].as_str().map(str::to_string))
+            .collect();
+        for name in ["Program", "Set Temperature"] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "missing {name} sensor in {names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_scene_lookup_keeps_a_lights_published_effects() {
+        let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+        fixture.fail_platform_refresh().await;
+        fixture.info.device_type = DeviceType::Light;
+        fixture.info.capabilities.push(DeviceCapability {
+            kind: crate::platform_api::DeviceCapabilityKind::ColorSetting,
+            instance: "colorRgb".to_string(),
+            parameters: None,
+            alarm_type: None,
+            event_state: None,
+        });
+        let state: StateHandle = Arc::new(State::new());
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("a scene lookup failure must not fail the light");
+        assert_eq!(
+            entities.state_only_len(),
+            1,
+            "the light still reports state"
+        );
+        assert!(
+            !entities
+                .discovery_payloads()
+                .unwrap()
+                .iter()
+                .any(|payload| payload.get("supported_color_modes").is_some()),
+            "no light config with an emptied effect list goes out"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fallback_scene_lookup_keeps_the_scene_select() {
+        // No nightlight, so only the scene select can mark the list
+        // incomplete. The Platform API lists no names and the fallback
+        // lookup fails.
+        let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+        fixture.fail_undoc_lookup().await;
+        fixture.info.device_type = DeviceType::AirPurifier;
+        let state: StateHandle = Arc::new(State::new());
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("a scene lookup failure must not fail the device");
+        assert_eq!(entities.state_only_len(), 0);
+        assert!(
+            !entities.is_complete(),
+            "the published scene select must not be removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fallback_lookup_for_a_scene_less_appliance_keeps_the_list_complete() {
+        let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
+        fixture.fail_undoc_lookup().await;
+        fixture.info.device_type = DeviceType::AirPurifier;
+        fixture.info.capabilities.clear();
+        let state: StateHandle = Arc::new(State::new());
+        state.set_platform_client(fixture.client.clone()).await;
+        let device = {
+            let mut device = state
+                .device_mut(&fixture.info.sku, &fixture.info.device)
+                .await;
+            device.set_http_device_info(fixture.info.clone());
+            device.clone()
+        };
+        assert!(!device.may_have_scenes());
+
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert!(
+            entities.is_complete(),
+            "a device without scenes must not block removal for good"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_entity_list_records_the_device_list_refresh() {
+        let mut device = h7124_as(DeviceType::AirPurifier);
+        device.http_device_list_fetched_at_ms = Some(1_700_000_000_000);
+        let state: StateHandle = Arc::new(State::new());
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert_eq!(entities.device_list_refresh(), Some(1_700_000_000_000));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_work_mode_marks_the_list_incomplete() {
+        let device = h7124_with_malformed_work_mode(DeviceType::Heater);
+        let state: StateHandle = Arc::new(State::new());
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert!(
+            !entities.is_complete(),
+            "published work-mode entities must survive a parse failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_that_is_not_controllable_keeps_its_published_entities() {
+        let device = device_with_capabilities("H6102", vec![]);
+        assert!(!device.is_controllable());
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        assert_eq!(entities.len(), 0);
+        assert!(!entities.is_complete());
+    }
 
     fn music_mode_capability(instance: &str) -> DeviceCapability {
         let info = crate::platform_api::test::music_device();
@@ -289,6 +725,337 @@ mod test {
         device
     }
 
+    #[tokio::test]
+    async fn unrepresentable_number_bounds_preserve_other_modes_and_work_mode_select() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        let mut cap = fixture["data"][0]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cap| cap["instance"] == "workMode")
+            .unwrap()
+            .clone();
+        let gears = cap["parameters"]["fields"][1]["options"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mode| mode["name"] == "gearMode")
+            .unwrap();
+        gears["options"] = serde_json::json!([
+            {"name": "Low", "value": 16_777_217},
+            {"name": "High", "value": 16_777_219}
+        ]);
+        let cap: DeviceCapability = serde_json::from_value(cap).unwrap();
+        let device = device_with_capabilities("H9999", vec![cap.clone()]);
+        let state = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        entities_for_work_mode(&device, &state, &cap, &mut entities)
+            .await
+            .unwrap();
+        let topics = entities.command_topics().unwrap();
+        let id = crate::service::hass::topic_safe_id(&device);
+        assert!(topics.contains(&format!("gv2mqtt/{id}/set-work-mode")));
+        assert!(topics.contains(&format!("gv2mqtt/number/{id}/command/sleep/5")));
+        assert!(!topics.contains(&format!("gv2mqtt/number/{id}/command/gearmode/1")));
+        assert!(
+            !entities.is_complete(),
+            "a published gear number must survive an unrepresentable range"
+        );
+    }
+
+    #[tokio::test]
+    async fn heater_named_gears_keep_preset_buttons_instead_of_a_number() {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            data: Vec<HttpDeviceInfo>,
+        }
+        let info = serde_json::from_str::<Fixture>(include_str!(
+            "../../test-data/list_devices_issue4.json"
+        ))
+        .unwrap()
+        .data
+        .into_iter()
+        .find(|device| device.sku == "H7131")
+        .unwrap();
+        let cap = info.capability_by_instance("workMode").unwrap().clone();
+        let heater = device_with_capabilities("H7131", vec![cap.clone()]);
+        let without_quirk = device_with_capabilities("TEST", vec![cap.clone()]);
+        let state: StateHandle = Arc::new(State::new());
+
+        let mut presets = EntityList::new();
+        entities_for_work_mode(&heater, &state, &cap, &mut presets)
+            .await
+            .unwrap();
+        let mut numeric = EntityList::new();
+        entities_for_work_mode(&without_quirk, &state, &cap, &mut numeric)
+            .await
+            .unwrap();
+        assert_eq!(
+            presets.len(),
+            6,
+            "three gear buttons, two mode buttons and the select"
+        );
+        assert_eq!(
+            numeric.len(),
+            4,
+            "one gear number, two mode buttons and the select"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_numeric_metadata_skips_only_the_number() {
+        let mut device = h7124_as(DeviceType::AirPurifier);
+        let info = device.http_device_info.as_mut().unwrap();
+        let cap = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .unwrap();
+        // Named values cannot form a numeric control when one value is text.
+        let mut json = serde_json::to_value(&*cap).unwrap();
+        json["parameters"]["fields"][1]["options"][0]["options"][0]["value"] =
+            serde_json::json!("invalid");
+        *cap = serde_json::from_value(json).unwrap();
+        let cap = cap.clone();
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        entities_for_work_mode(&device, &state, &cap, &mut entities)
+            .await
+            .unwrap();
+        assert_eq!(
+            entities.len(),
+            4,
+            "three mode buttons and the select survive"
+        );
+        assert!(
+            !entities.is_complete(),
+            "a published gear number must survive invalid metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mode_with_a_non_integer_value_keeps_the_list_incomplete() {
+        let mut device = h7124_as(DeviceType::AirPurifier);
+        let info = device.http_device_info.as_mut().unwrap();
+        let cap = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .unwrap();
+        // The Turbo mode's id arrives as text instead of an integer.
+        let mut json = serde_json::to_value(&*cap).unwrap();
+        json["parameters"]["fields"][0]["options"][3]["value"] = serde_json::json!("7");
+        *cap = serde_json::from_value(json).unwrap();
+        let cap = cap.clone();
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        entities_for_work_mode(&device, &state, &cap, &mut entities)
+            .await
+            .unwrap();
+        assert!(
+            !entities.is_complete(),
+            "a published Turbo button must survive a malformed mode id"
+        );
+    }
+
+    /// Govee can localize the `modeValue` names and not the `workMode` names
+    /// (upstream wez/govee2mqtt#645). The gear speeds then cannot be joined
+    /// to their mode; that is not the device losing its gear control, so two
+    /// such lists in a row must not remove it.
+    #[tokio::test]
+    async fn unmatched_localized_mode_values_keep_the_list_incomplete() {
+        let parse = |rename: bool| {
+            let mut device = h7124_as(DeviceType::AirPurifier);
+            let info = device.http_device_info.as_mut().unwrap();
+            let cap = info
+                .capabilities
+                .iter_mut()
+                .find(|cap| cap.instance == "workMode")
+                .unwrap();
+            let mut json = serde_json::to_value(&*cap).unwrap();
+            if rename {
+                json["parameters"]["fields"][1]["options"][0]["name"] =
+                    serde_json::json!("Gangschaltung");
+            }
+            *cap = serde_json::from_value(json).unwrap();
+            let cap = cap.clone();
+            (device, cap)
+        };
+        for (rename, complete) in [(false, true), (true, false)] {
+            let (device, cap) = parse(rename);
+            let state: StateHandle = Arc::new(State::new());
+            let mut entities = EntityList::new();
+            entities_for_work_mode(&device, &state, &cap, &mut entities)
+                .await
+                .unwrap();
+            assert_eq!(
+                entities.is_complete(),
+                complete,
+                "renamed modeValue: {rename}"
+            );
+        }
+    }
+
+    /// Work-mode metadata that does not parse builds an on/off-only fan. It
+    /// must not replace the published fan with its speed and presets.
+    #[tokio::test]
+    async fn an_unparsable_work_mode_keeps_the_published_fan() {
+        let mut device = h7124_as(DeviceType::AirPurifier);
+        let info = device.http_device_info.as_mut().unwrap();
+        let cap = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .unwrap();
+        let mut json = serde_json::to_value(&*cap).unwrap();
+        // No workMode field: the capability cannot be parsed.
+        json["parameters"]["fields"][0]["fieldName"] = serde_json::json!("broken");
+        *cap = serde_json::from_value(json).unwrap();
+        assert!(ParsedWorkMode::with_device(&device).is_err());
+        let state: StateHandle = Arc::new(State::new());
+        {
+            let mut canonical = state.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        }
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .unwrap();
+        let fan_id = format!(
+            "gv2mqtt-{}-fan",
+            crate::service::hass::topic_safe_id(&device)
+        );
+        assert!(!entities
+            .discovery_payloads()
+            .unwrap()
+            .iter()
+            .any(|payload| payload["unique_id"] == fan_id.as_str()));
+        assert!(entities.state_only_len() > 0);
+        assert!(!entities.is_complete());
+    }
+
+    /// With the gear speeds unmatched, the fan would lose its speed control.
+    /// It must keep its published config and only send state.
+    #[tokio::test]
+    async fn unmatched_localized_mode_values_keep_the_published_fan() {
+        for rename in [false, true] {
+            let mut device = h7124_as(DeviceType::AirPurifier);
+            if rename {
+                let info = device.http_device_info.as_mut().unwrap();
+                let cap = info
+                    .capabilities
+                    .iter_mut()
+                    .find(|cap| cap.instance == "workMode")
+                    .unwrap();
+                let mut json = serde_json::to_value(&*cap).unwrap();
+                json["parameters"]["fields"][1]["options"][0]["name"] =
+                    serde_json::json!("Gangschaltung");
+                *cap = serde_json::from_value(json).unwrap();
+            }
+            let state: StateHandle = Arc::new(State::new());
+            {
+                let mut canonical = state.device_mut(&device.sku, &device.id).await;
+                canonical.set_scene_catalog(SceneCatalogCache {
+                    platform_signature: None,
+                    categories: vec![],
+                });
+            }
+            let mut entities = EntityList::new();
+            enumerate_entities_for_device(&device, &state, &mut entities)
+                .await
+                .unwrap();
+            let fan_id = format!(
+                "gv2mqtt-{}-fan",
+                crate::service::hass::topic_safe_id(&device)
+            );
+            let fan_refreshed = entities
+                .discovery_payloads()
+                .unwrap()
+                .iter()
+                .any(|payload| payload["unique_id"] == fan_id.as_str());
+            assert_eq!(fan_refreshed, !rename, "renamed modeValue: {rename}");
+            assert_eq!(entities.state_only_len() > 0, rename);
+        }
+    }
+
+    /// Issue 68: once its translated option name can be read, an H66A1 is an
+    /// ordinary light. `movieMode` itself gets no entity and costs no other.
+    #[tokio::test]
+    async fn an_h66a1_with_a_translated_movie_mode_publishes_its_light_and_segments() {
+        let info = crate::platform_api::test::h66a1_device();
+        let segments = info
+            .supports_segmented_rgb()
+            .expect("a segmented light")
+            .count();
+        assert!(segments > 0);
+        let mut device = ServiceDevice::new(&info.sku, &info.device);
+        device.http_device_info = Some(info.clone());
+
+        let state: StateHandle = Arc::new(State::new());
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect("movieMode must not fail the device");
+        assert!(entities.is_complete());
+        assert_eq!(entities.state_only_len(), 0);
+
+        let payloads = entities.discovery_payloads().unwrap();
+        let light_id = format!("gv2mqtt-{}", crate::service::hass::topic_safe_id(&device));
+        let light = payloads
+            .iter()
+            .find(|payload| payload["unique_id"] == light_id.as_str())
+            .expect("the main light");
+        assert_eq!(light["brightness"], true);
+        assert!(light["supported_color_modes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("rgb")));
+        let segment_lights = payloads
+            .iter()
+            .filter_map(|payload| payload["unique_id"].as_str())
+            .filter_map(|id| id.strip_prefix(&format!("{light_id}-")))
+            .filter(|segment| segment.parse::<u32>().is_ok())
+            .count();
+        assert_eq!(segment_lights, segments);
+        assert!(
+            !payloads
+                .iter()
+                .any(|payload| payload.to_string().to_lowercase().contains("movie")),
+            "movieMode itself is not offered"
+        );
+
+        // The same light without movieMode has exactly the same entities.
+        let mut without = device.clone();
+        without
+            .http_device_info
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .retain(|cap| cap.instance != "movieMode");
+        assert_eq!(
+            without
+                .http_device_info
+                .as_ref()
+                .unwrap()
+                .capabilities
+                .len()
+                + 1,
+            info.capabilities.len()
+        );
+        assert_eq!(entity_count(&without).await, entities.len());
+    }
+
     /// Enumerates against a state that already holds an (empty) scene catalog
     /// for the device, so the light entity's effect list is served from cache
     /// and no test ever reaches out to the Govee API.
@@ -307,6 +1074,138 @@ mod test {
             .await
             .expect("enumeration must not fail");
         entities.len()
+    }
+
+    /// The H7124 purifier this feature was built for, with its `device_type`
+    /// swapped so the same capability list can be enumerated as two different
+    /// device kinds.
+    fn h7124_as(device_type: DeviceType) -> ServiceDevice {
+        #[derive(serde::Deserialize)]
+        struct DeviceListFixture {
+            data: Vec<HttpDeviceInfo>,
+        }
+        let resp: DeviceListFixture =
+            crate::platform_api::from_json(include_str!("../../test-data/purifier-h7124.json"))
+                .unwrap();
+        let mut info = resp.data.into_iter().next().unwrap();
+        info.device_type = device_type;
+        info.device = DEVICE_ID.to_string();
+
+        let mut device = ServiceDevice::new("H7124", DEVICE_ID);
+        device.http_device_info = Some(info);
+        device
+    }
+
+    /// Give the H7124 fixture a `workMode` capability that the parser rejects,
+    /// while leaving every other capability identical for differential tests.
+    fn h7124_with_malformed_work_mode(device_type: DeviceType) -> ServiceDevice {
+        let mut device = h7124_as(device_type);
+        let info = device
+            .http_device_info
+            .as_mut()
+            .expect("H7124 fixture has Platform API metadata");
+        let work_mode = info
+            .capabilities
+            .iter_mut()
+            .find(|cap| cap.instance == "workMode")
+            .expect("H7124 fixture has a workMode capability");
+        *work_mode = DeviceCapability {
+            kind: DeviceCapabilityKind::WorkMode,
+            instance: "workMode".to_string(),
+            parameters: Some(DeviceParameters::Struct { fields: vec![] }),
+            alarm_type: None,
+            event_state: None,
+        };
+        device
+    }
+
+    /// An `AirPurifier` gains exactly one entity over the same capabilities
+    /// enumerated as a `Heater`: the fan.
+    ///
+    /// `Heater` is the comparison because it shares every other branch --
+    /// both are non-`Light` (so both get a scene-mode select) and neither is a
+    /// humidifier -- so the delta isolates the fan dispatch arm itself.
+    ///
+    /// This is the test that was missing: every other fan test calls
+    /// `Fan::new` directly, so deleting the `DeviceType::Fan | AirPurifier`
+    /// arm from `enumerate_entities_for_device` left the whole suite green
+    /// while the feature was entirely unreachable in production.
+    #[tokio::test]
+    async fn an_air_purifier_gains_exactly_one_entity_the_fan() {
+        let as_heater = entity_count(&h7124_as(DeviceType::Heater)).await;
+        let as_purifier = entity_count(&h7124_as(DeviceType::AirPurifier)).await;
+
+        assert_eq!(
+            as_purifier,
+            as_heater + 1,
+            "an air purifier must gain the fan entity and nothing else \
+             (heater: {as_heater}, purifier: {as_purifier})"
+        );
+    }
+
+    /// `DeviceType::Fan` takes the same arm. Asserted separately because the
+    /// match covers two variants and a typo could drop either one.
+    #[tokio::test]
+    async fn a_fan_device_type_also_gains_the_fan_entity() {
+        let as_heater = entity_count(&h7124_as(DeviceType::Heater)).await;
+        let as_fan = entity_count(&h7124_as(DeviceType::Fan)).await;
+
+        assert_eq!(as_fan, as_heater + 1);
+    }
+
+    /// The fan is additive. A purifier keeps the power switch, work-mode
+    /// entities and scene select it had before, so existing automations that
+    /// reference them keep working (upstream wez/govee2mqtt#283).
+    #[tokio::test]
+    async fn the_fan_is_additive_and_removes_nothing() {
+        // The sibling test already pins the purifier-vs-heater delta. Asserting
+        // it again here would make this test a duplicate, and a duplicate of a
+        // DIFFERENTIAL check cannot see a regression that removes an entity
+        // from BOTH device types -- which nearly every enumeration branch is,
+        // since most are device-type independent.
+        //
+        // So this one keeps an absolute count instead. It is brittle by
+        // design: it must be updated deliberately when the H7124's entity set
+        // legitimately changes, which is the point.
+        let as_purifier = entity_count(&h7124_as(DeviceType::AirPurifier)).await;
+
+        assert_eq!(
+            as_purifier, 16,
+            "the H7124 publishes a fixed set from powerSwitch, workMode, \
+             nightlightToggle, brightness, colorRgb, nightlightScene, \
+             filterLifeTime and airQuality, plus the fan. A change here means \
+             an entity appeared or vanished -- confirm which before updating \
+             this number.\n\
+             \n\
+             The same device on real hardware publishes 17: `entity_count` \
+             seeds an EMPTY scene catalog, so `SceneModeSelect` returns None \
+             here and `select.<device>_mode_scene` is the one entity a live \
+             run has and this test does not. Verified against an H7124 via \
+             scripts/live_mqtt.py."
+        );
+    }
+
+    /// A work-mode capability that cannot be parsed costs its own entities and
+    /// nothing else.
+    ///
+    /// `Fan::new` promises a device with unusable work-mode metadata still gets
+    /// its power switch, sensors and an on/off-only fan. That promise was
+    /// hollow: `entities_for_work_mode(..)?` two arms later aborted the whole
+    /// device, and `enumerate_all_entites` discarded the scratch list. Found by
+    /// Copilot on PR #56.
+    #[tokio::test]
+    async fn a_malformed_work_mode_does_not_cost_the_device_its_other_entities() {
+        let as_heater = entity_count(&h7124_with_malformed_work_mode(DeviceType::Heater)).await;
+        let as_purifier =
+            entity_count(&h7124_with_malformed_work_mode(DeviceType::AirPurifier)).await;
+
+        assert_eq!(
+            as_purifier,
+            as_heater + 1,
+            "the malformed capability must cost only its own work-mode entities; \
+             the purifier must retain the same non-fan baseline plus its \
+             on/off-only fan (heater: {as_heater}, purifier: {as_purifier})"
+        );
     }
 
     /// A Platform-API device that advertises `musicMode` gains exactly two
@@ -413,6 +1312,114 @@ mod test {
         assert_eq!(
             with, without,
             "a LAN-only device must not get a sensitivity slider"
+        );
+    }
+
+    /// A malformed Platform API response (empty capability instance name)
+    /// must fail enumeration loud through the real call graph -- not just
+    /// `command_routes`'s own synthetic unit tests -- rather than let
+    /// `instantiate_route` build a truncated command topic (`.../command/`)
+    /// that no registered route pattern, and therefore no `hass.rs`
+    /// subscription, would ever match.
+    #[tokio::test]
+    async fn a_capability_with_an_empty_instance_name_fails_enumeration() {
+        let device = device_with_capabilities(
+            "H9999",
+            vec![DeviceCapability {
+                kind: DeviceCapabilityKind::Toggle,
+                instance: String::new(),
+                parameters: None,
+                alarm_type: None,
+                event_state: None,
+            }],
+        );
+        let state: StateHandle = Arc::new(State::new());
+        {
+            let mut canonical = state.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        }
+
+        let mut entities = EntityList::new();
+        let error = enumerate_entities_for_device(&device, &state, &mut entities)
+            .await
+            .expect_err(
+                "an empty capability instance must not silently advertise a malformed topic",
+            );
+        assert!(
+            error.to_string().contains("empty parameter 'instance'"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    /// `enumerate_all_entites` must isolate one device's enumeration failure
+    /// instead of propagating it with `?`: previously, the malformed device
+    /// below would abort the whole batch and `enumerate_all_entites` would
+    /// return `Err`, taking every other device's entities down with it (and,
+    /// through `run_mqtt_loop`, the whole bridge process).
+    #[tokio::test]
+    async fn one_devices_malformed_capability_does_not_abort_the_rest() {
+        let state: StateHandle = Arc::new(State::new());
+
+        const GOOD_ID: &str = "AA:BB:CC:DD:EE:01";
+        const BAD_ID: &str = "AA:BB:CC:DD:EE:02";
+
+        {
+            let mut good = state.device_mut("H9999", GOOD_ID).await;
+            good.http_device_info = Some(HttpDeviceInfo {
+                sku: "H9999".to_string(),
+                device: GOOD_ID.to_string(),
+                device_name: "Good Light".to_string(),
+                device_type: DeviceType::Light,
+                capabilities: vec![],
+            });
+            good.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        }
+        {
+            let mut bad = state.device_mut("H9999", BAD_ID).await;
+            bad.http_device_info = Some(HttpDeviceInfo {
+                sku: "H9999".to_string(),
+                device: BAD_ID.to_string(),
+                device_name: "Bad Light".to_string(),
+                device_type: DeviceType::Light,
+                capabilities: vec![DeviceCapability {
+                    kind: DeviceCapabilityKind::Toggle,
+                    instance: String::new(),
+                    parameters: None,
+                    alarm_type: None,
+                    event_state: None,
+                }],
+            });
+            bad.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        }
+
+        let entities = enumerate_all_entites(&state)
+            .await
+            .expect("one device's malformed capability must not abort the whole batch");
+
+        // Exact count, not just a lower bound: 2 unconditional global
+        // entities (version diagnostic + purge-caches button) plus 2
+        // unconditional per-device entities for the well-formed device
+        // (status diagnostic + request-platform-data button). The malformed
+        // device contributes exactly zero -- `enumerate_all_entites` merges
+        // a device's entities in only after that device's enumeration fully
+        // succeeds, so its partial progress (the two entities added before
+        // its Toggle capability failed) is discarded, not published. This
+        // holds regardless of `state.devices()` iteration order.
+        assert_eq!(
+            entities.len(),
+            4,
+            "the well-formed device's entities must register and the malformed \
+             device must contribute none (no partial entity set): got {} entities",
+            entities.len()
         );
     }
 }

@@ -1,6 +1,7 @@
 use crate::ble::{Base64HexBytes, SetSceneCode};
 use crate::opt_env_var;
 use crate::platform_api::from_json;
+use crate::service::state::{Control, Dispatch};
 use crate::undoc_api::GoveeUndocumentedApi;
 use anyhow::Context;
 use if_addrs::IfAddr;
@@ -515,10 +516,71 @@ pub struct LanDevice {
 
 impl LanDevice {
     pub async fn send_request(&self, msg: Request) -> anyhow::Result<()> {
-        log::trace!("LanDevice::send_request to {:?} {msg:?}", self.ip);
-        let client = udp_socket_for_target(self.ip).await?;
+        Dispatch::Untracked.bind(self).send_request(msg).await
+    }
+
+    pub async fn send_turn(&self, on: bool) -> anyhow::Result<()> {
+        Dispatch::Untracked.bind(self).send_turn(on).await
+    }
+
+    pub async fn send_brightness(&self, percent: u8) -> anyhow::Result<()> {
+        Dispatch::Untracked
+            .bind(self)
+            .send_brightness(percent)
+            .await
+    }
+
+    pub async fn send_color_rgb(&self, color: DeviceColor) -> anyhow::Result<()> {
+        Dispatch::Untracked.bind(self).send_color_rgb(color).await
+    }
+
+    pub async fn send_real(&self, commands: Vec<String>) -> anyhow::Result<()> {
+        Dispatch::Untracked.bind(self).send_real(commands).await
+    }
+
+    pub async fn send_color_temperature_kelvin(
+        &self,
+        color_temperature_kelvin: u32,
+    ) -> anyhow::Result<()> {
+        Dispatch::Untracked
+            .bind(self)
+            .send_color_temperature_kelvin(color_temperature_kelvin)
+            .await
+    }
+
+    pub async fn encode_scene_by_name(&self, scene_name: &str) -> anyhow::Result<Vec<String>> {
+        for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
+            for scene in category.scenes {
+                for effect in scene.light_effects {
+                    if scene.scene_name == scene_name && effect.scene_code != 0 {
+                        let encoded = Base64HexBytes::encode_for_sku(
+                            "Generic:Light",
+                            &SetSceneCode::new(effect.scene_code, effect.scence_param),
+                        )?
+                        .base64();
+                        log::info!(
+                            "sending scene packet {encoded:x?} for {scene_name}, code {}",
+                            effect.scene_code
+                        );
+                        return Ok(encoded);
+                    }
+                }
+            }
+        }
+
+        anyhow::bail!("unable to set scene {scene_name} for {}", self.device);
+    }
+}
+
+impl Control<'_, LanDevice> {
+    pub async fn send_request(&self, msg: Request) -> anyhow::Result<()> {
+        log::trace!("LanDevice::send_request to {:?} {msg:?}", self.sender.ip);
+        let client = udp_socket_for_target(self.sender.ip).await?;
         let data = serde_json::to_string(&RequestMessage { msg })?;
-        client.send_to(data.as_bytes(), (self.ip, CMD_PORT)).await?;
+        self.dispatch.handoff(None).await;
+        client
+            .send_to(data.as_bytes(), (self.sender.ip, CMD_PORT))
+            .await?;
 
         Ok(())
     }
@@ -557,29 +619,6 @@ impl LanDevice {
             color_temperature_kelvin,
         })
         .await
-    }
-
-    pub async fn set_scene_by_name(&self, scene_name: &str) -> anyhow::Result<()> {
-        for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
-            for scene in category.scenes {
-                for effect in scene.light_effects {
-                    if scene.scene_name == scene_name && effect.scene_code != 0 {
-                        let encoded = Base64HexBytes::encode_for_sku(
-                            "Generic:Light",
-                            &SetSceneCode::new(effect.scene_code, effect.scence_param),
-                        )?
-                        .base64();
-                        log::info!(
-                            "sending scene packet {encoded:x?} for {scene_name}, code {}",
-                            effect.scene_code
-                        );
-                        return self.send_real(encoded).await;
-                    }
-                }
-            }
-        }
-
-        anyhow::bail!("unable to set scene {scene_name} for {}", self.device);
     }
 }
 
@@ -800,6 +839,11 @@ async fn lan_disco(
     options: DiscoOptions,
     inner: Arc<ClientInner>,
 ) -> anyhow::Result<Receiver<LanDevice>> {
+    #[cfg(test)]
+    let listener_guard = {
+        static PORT: Mutex<()> = Mutex::const_new(());
+        PORT.lock().await
+    };
     let listen = UdpSocket::bind(("0.0.0.0", LISTEN_PORT)).await.context(
         "Cannot bind to UDP Port 4002, which is required \
         for the Govee LAN API to function. Most likely cause is that you \
@@ -896,6 +940,8 @@ async fn lan_disco(
     }
 
     tokio::spawn(async move {
+        #[cfg(test)]
+        let _listener_guard = listener_guard;
         if let Err(err) = run_disco(&options, listen, tx, inner).await {
             log::error!("Error at the disco: {err:#}");
         }
@@ -1004,6 +1050,19 @@ impl Client {
         self.inner.breaker_failure(device.ip, Instant::now());
         anyhow::bail!("timed out waiting for status from {}", device.ip);
     }
+}
+
+/// Simulated devices share the fixed command port. Only the standard
+/// loopback address is available by default on macOS. Keep the guard
+/// until the socket closes so parallel tests cannot race to bind it.
+#[cfg(test)]
+pub(crate) async fn bind_loopback_device() -> (tokio::sync::MutexGuard<'static, ()>, UdpSocket) {
+    static PORT: Mutex<()> = Mutex::const_new(());
+    let guard = PORT.lock().await;
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, CMD_PORT))
+        .await
+        .expect("bind the loopback device command port");
+    (guard, socket)
 }
 
 #[cfg(test)]
@@ -1312,7 +1371,7 @@ mod tests {
 
     #[test]
     fn scan_reply_does_not_reset_failure_counter() {
-        // Regression (squad P1): scans arrive every ~60s, polls every
+        // Regression: scans arrive every ~60s, polls every
         // 30s. If a scan reply cleared the counter, a device that
         // answers scans but drops status queries could never
         // accumulate `threshold` failures and the breaker would never
@@ -1328,7 +1387,7 @@ mod tests {
 
     #[test]
     fn scan_reply_during_half_open_probe_is_ignored() {
-        // Regression (squad P1): a scan reply arriving while a probe
+        // Regression: a scan reply arriving while a probe
         // is in flight must not destroy the entry, or the probe's
         // failure would restart the ladder at base cooldown.
         let mut b = breaker(3, 300 * SEC);
@@ -1348,7 +1407,7 @@ mod tests {
 
     #[test]
     fn probe_expiry_covers_large_query_schedules() {
-        // Regression (CodeRabbit #40): with attempts=100 a probe
+        // Regression: with attempts=100 a probe
         // legitimately runs ~293s; a fixed 45s expiry would reclaim
         // the slot mid-probe and start a concurrent probe.
         let policy = LanQueryPolicy {
@@ -1441,11 +1500,7 @@ mod tests {
 
     // -- Loopback integration: prove the on-wire retransmit bound --
 
-    async fn loopback_client(policy: LanQueryPolicy) -> (Client, LanDevice, UdpSocket) {
-        // Bind the device side first so client sends have a receiver.
-        let device_sock = UdpSocket::bind(("127.0.0.1", CMD_PORT))
-            .await
-            .expect("bind 127.0.0.1:4003 for test device");
+    async fn loopback_client(policy: LanQueryPolicy) -> (Client, LanDevice) {
         let options = DiscoOptions {
             enable_multicast: false,
             additional_addresses: vec![],
@@ -1456,7 +1511,7 @@ mod tests {
         };
         let (client, _scan) = Client::new(options).await.expect("client");
         let device = LanDevice {
-            ip: "127.0.0.1".parse().unwrap(),
+            ip: Ipv4Addr::LOCALHOST.into(),
             device: "AA:BB:CC:DD:EE:FF:00:11".to_string(),
             sku: "H6001".to_string(),
             ble_version_hard: String::new(),
@@ -1464,7 +1519,7 @@ mod tests {
             wifi_version_hard: String::new(),
             wifi_version_soft: String::new(),
         };
-        (client, device, device_sock)
+        (client, device)
     }
 
     /// Count datagrams arriving at the device socket until `idle`
@@ -1494,8 +1549,7 @@ mod tests {
             .map(|e| e.consecutive_failures)
     }
 
-    // All loopback scenarios share fixed ports 4002/4003, so they run
-    // inside ONE test to avoid a bind race under the parallel harness.
+    // These scenarios share one client and its breaker state.
     // 100ms backoff gives the scenario-B reply a ~200ms window instead
     // of ~40ms — thin margins flake on loaded CI boxes.
     #[tokio::test]
@@ -1504,7 +1558,8 @@ mod tests {
             attempts: 3,
             initial_backoff: 100 * MS,
         };
-        let (client, device, device_sock) = loopback_client(policy).await;
+        let (_port, device_sock) = bind_loopback_device().await;
+        let (client, device) = loopback_client(policy).await;
 
         // Scenario A: device never answers. The client must send
         // exactly `attempts` datagrams and then fail. This is the

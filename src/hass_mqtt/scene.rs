@@ -1,5 +1,8 @@
 use crate::hass_mqtt::base::EntityConfig;
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::command_routes::CommandTopic;
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
 use crate::service::hass::HassClient;
 use crate::service::state::StateHandle;
 use async_trait::async_trait;
@@ -10,7 +13,7 @@ pub struct SceneConfig {
     #[serde(flatten)]
     pub base: EntityConfig,
 
-    pub command_topic: String,
+    pub command_topic: CommandTopic,
     pub payload_on: String,
 }
 
@@ -22,6 +25,10 @@ impl SceneConfig {
 
 #[async_trait]
 impl EntityInstance for SceneConfig {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("scene", &self.base, &self)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.publish(state, client).await
     }

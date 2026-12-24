@@ -546,14 +546,14 @@ fn rice_cooker_report_body(data: &[u8]) -> anyhow::Result<&[u8]> {
 
 /// `AA 05 00 <program>` from the H7180 rice cooker: the currently
 /// active program slot, `0` when the cooker is in standby. Observed
-/// live on 2026-09-01 (wez/govee2mqtt#173): the value moved
+/// live on 2026-09-01: the value moved
 /// `0 -> 1 -> 0 -> 4 -> 0 -> 3 -> 0` in lockstep with programs being
 /// started and stopped from the Govee app, and every `AA 19` frame in
 /// the same bursts mirrored the same id. The same `aa 05 00` family
 /// carries the active mode/slot on the H7160 humidifier and the
 /// H7171/H717A kettles (homebridge-govee `kettle.js` function `0500`).
-/// Which physical cooking function each id maps to is not yet known,
-/// so no names are assigned anywhere.
+/// [`rice_cooker_program_name`] maps the ids to the appliance's program
+/// names.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NotifyRiceCookerActiveProgram {
     pub program: u8,
@@ -586,8 +586,9 @@ impl NotifyRiceCookerActiveProgram {
 /// exist in the kettle dialect, where `aa 19` byte 2 is a heating
 /// state instead — the cooker evidently repurposed the family).
 /// `<phase>` was `2` while program 1 ran and `1` for programs 3/4;
-/// its meaning is unconfirmed, so it is surfaced only as a raw
-/// diagnostic attribute.
+/// its meaning is unconfirmed apart from phase 8 with program 0, which is
+/// Keep Warm (see [`rice_cooker_state_name`]). The phase is also
+/// surfaced as a raw diagnostic attribute.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NotifyRiceCookerProgramPhase {
     pub program: u8,
@@ -623,8 +624,9 @@ impl NotifyRiceCookerProgramPhase {
 /// `aa 10 01 1C 84` = 73.00°F corroborates. The captured cooker values
 /// were 13100/14900/11300 centi-°F = 131/149/113°F = exactly 55/65/45°C,
 /// moving only when a temperature was changed in the Govee app, so this
-/// is read as a set-point, not a probe reading. `0x02D0` (720, presumed
-/// minutes = 12h) never varied and is not decoded.
+/// is read as a set-point, not a probe reading. `0x02D0` (720 minutes =
+/// 12h) is the keep-warm duration: it read 720 in every program and
+/// halved to 360 when the keep-warm window was changed to 6h.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotifyRiceCookerProgramParams {
     pub program: u8,
@@ -677,14 +679,16 @@ impl NotifyRiceCookerProgramParams {
         }
     }
 
-    /// The program's configured duration in minutes, held immediately
-    /// after the temperature field.
+    /// The keep-warm duration in minutes, held immediately after the
+    /// temperature field. It is how long the cooker keeps the food warm
+    /// once the program is done, not how long the program cooks.
     ///
     /// Confirmed 2026-09-02: all three known program layouts carried
-    /// 720 at this same relative offset, and the value halved to 360
-    /// the instant the keep-warm duration was changed from 12h to 6h
-    /// on the appliance -- which also fixes the unit as minutes.
-    pub fn duration_minutes(&self) -> Option<u16> {
+    /// 720 at this same relative offset whatever the program, and the
+    /// value halved to 360 the instant the keep-warm duration was
+    /// changed from 12h to 6h on the appliance -- which also fixes the
+    /// unit as minutes.
+    pub fn keep_warm_duration_minutes(&self) -> Option<u16> {
         let idx = self.temperature_index()? + 2;
         let value = u16::from_be_bytes([self.params[idx], self.params[idx + 1]]);
         (1..=1440).contains(&value).then_some(value)
@@ -745,35 +749,16 @@ pub fn rice_cooker_program_options() -> Vec<String> {
     (0..=5u8).map(rice_cooker_program_name).collect()
 }
 
-/// Video ("DreamView" / camera sync) mode for TV backlights, as the
-/// BLE-style frame `33 05 00 <screen> <style> <saturation>`: `screen` 1 =
-/// whole screen, 0 = part of it; `style` 0 = movie, 1 = game; `saturation`
-/// 0-100. Reverse-engineered on the H6199 (Obi2000/Govee-H6199-Reverse-
-/// Engineering) and verified on an H605C over AWS IoT `ptReal`
-/// (lasswellt/govee-homeassistant#187; 2026-11-12 here: the frame put the
-/// strip dark on a black screen, a colour write lit it again). There is no
-/// video-off opcode: any colour, temperature or scene write leaves the mode.
-pub fn video_mode_command(whole_screen: bool, game_style: bool, saturation: u8) -> Base64HexBytes {
-    Base64HexBytes(HexBytes(finish(vec![
-        0x33,
-        0x05,
-        0x00,
-        u8::from(whole_screen),
-        u8::from(game_style),
-        saturation.min(100),
-    ])))
-}
-
 /// Human-readable name for an H7180 program id.
 ///
-/// Every mapping here was confirmed on 2026-09-02 by Colin naming each
-/// program aloud as he started it on the appliance, so these are
+/// Every mapping here was confirmed on 2026-09-02 by starting each
+/// program on the appliance and noting which one it was, so these are
 /// observations rather than inferences. Unknown ids fall back to the
 /// numeric form rather than inventing a name.
 ///
 /// Keep Warm is deliberately absent: it is not a program. It appears as
 /// program 0 with phase 8, which is why phase 8 also shows up in the
-/// tail of a finished Steam run.
+/// tail of a finished Steam run. [`rice_cooker_state_name`] names it.
 pub fn rice_cooker_program_name(program: u8) -> String {
     match program {
         0 => "Standby".to_string(),
@@ -783,6 +768,22 @@ pub fn rice_cooker_program_name(program: u8) -> String {
         4 => "Slow Cook".to_string(),
         5 => "DIY".to_string(),
         n => format!("Program {n}"),
+    }
+}
+
+/// The `AA 19` phase byte the cooker reports with program 0 while it
+/// keeps food warm.
+pub const RICE_COOKER_KEEP_WARM_PHASE: u8 = 8;
+
+/// What the cooker is doing, for display: the program name, except that
+/// program 0 in the keep-warm phase reads `Keep Warm` instead of
+/// `Standby`. Any other phase leaves the program name alone, and so does
+/// a phase that has not been reported yet.
+pub fn rice_cooker_state_name(program: u8, phase: Option<u8>) -> String {
+    if program == 0 && phase == Some(RICE_COOKER_KEEP_WARM_PHASE) {
+        "Keep Warm".to_string()
+    } else {
+        rice_cooker_program_name(program)
     }
 }
 
@@ -855,6 +856,25 @@ fn finish(mut data: Vec<u8>) -> Vec<u8> {
     data.resize(19, 0);
     data.push(checksum);
     data
+}
+
+/// Video ("DreamView" / camera sync) mode for TV backlights, as the
+/// BLE-style frame `33 05 00 <screen> <style> <saturation>`: `screen` 1 =
+/// whole screen, 0 = part of it; `style` 0 = movie, 1 = game; `saturation`
+/// 0-100. Reverse-engineered on the H6199 (Obi2000/Govee-H6199-Reverse-
+/// Engineering) and also used by lasswellt/govee-homeassistant#187. On an
+/// H605C over AWS IoT `ptReal` the frame put the strip dark on a black
+/// screen, and a colour write lit it again. There is no video-off opcode:
+/// any colour, temperature or scene write leaves the mode.
+pub fn video_mode_command(whole_screen: bool, game_style: bool, saturation: u8) -> Base64HexBytes {
+    Base64HexBytes(HexBytes(finish(vec![
+        0x33,
+        0x05,
+        0x00,
+        u8::from(whole_screen),
+        u8::from(game_style),
+        saturation.min(100),
+    ])))
 }
 
 impl DecodePacketParam for bool {
@@ -1081,7 +1101,7 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
     }
 
     /// Every fixture below is a verbatim frame from the 2026-09-01
-    /// H7180 account-topic capture (wez/govee2mqtt#173); nothing is
+    /// H7180 account-topic capture; nothing is
     /// synthesized. Comments give the burst context.
     mod rice_cooker {
         use super::*;
@@ -1254,7 +1274,8 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
             }
         }
 
-        /// Unknown program layouts must not fabricate a temperature.
+        /// Unknown program layouts must not fabricate a temperature, keep-warm
+        /// duration or schedule.
         #[test]
         fn unknown_program_yields_no_temperature() {
             let p = NotifyRiceCookerProgramParams {
@@ -1262,15 +1283,92 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
                 params: [0xFF; 16],
             };
             assert_eq!(p.set_temperature_centi_fahrenheit(), None);
+            assert_eq!(p.keep_warm_duration_minutes(), None);
+            assert_eq!(p.scheduled_finish_in_minutes(), None);
+        }
+
+        fn params_of(frame: &[u8; 20]) -> NotifyRiceCookerProgramParams {
+            match decode(frame) {
+                GoveeBlePacket::NotifyRiceCookerProgramParams(p) => p,
+                other => panic!("expected program params, got {other:?}"),
+            }
+        }
+
+        /// 720 minutes (12 h) sits right after the set temperature in every
+        /// captured program block, at each program's own offset, and none of
+        /// those runs had a delayed finish set.
+        #[test]
+        fn keep_warm_duration_follows_the_temperature_field() {
+            // The 07:09:46 program 1, 07:10:32 program 3 and 07:10:15
+            // program 4 blocks from the tests above.
+            let p1 = params_of(&[
+                0xAA, 0x05, 0x01, 0x00, 0x00, 0x00, 0x01, 0x33, 0x2C, 0x02, 0xD0, 0x01, 0x00, 0x2D,
+                0x00, 0x00, 0x2D, 0x02, 0x00, 0x61,
+            ]);
+            let p3 = params_of(&[
+                0xAA, 0x05, 0x03, 0x00, 0x46, 0x00, 0x00, 0x01, 0x2C, 0x24, 0x02, 0xD0, 0x01, 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x31,
+            ]);
+            let p4 = params_of(&[
+                0xAA, 0x05, 0x04, 0x03, 0x00, 0x78, 0x00, 0x00, 0x01, 0x33, 0x2C, 0x02, 0xD0, 0x01,
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x1C,
+            ]);
+            for p in [p1, p3, p4] {
+                assert_eq!(p.keep_warm_duration_minutes(), Some(720));
+                assert_eq!(p.scheduled_finish_in_minutes(), None);
+            }
+        }
+
+        /// The delayed finish is the u16 three bytes before the set
+        /// temperature. Built from the program 3 layout rather than a
+        /// captured frame, so the offset and the 1..=1440 window are pinned.
+        #[test]
+        fn scheduled_finish_is_read_before_the_temperature_field() {
+            let mut p = params_of(&[
+                0xAA, 0x05, 0x03, 0x00, 0x46, 0x00, 0x00, 0x01, 0x2C, 0x24, 0x02, 0xD0, 0x01, 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x31,
+            ]);
+            p.params[2] = 0x00;
+            p.params[3] = 0xAD;
+            assert_eq!(p.scheduled_finish_in_minutes(), Some(173));
+            assert_eq!(p.set_temperature_centi_fahrenheit(), Some(11300));
+
+            p.params[2] = 0x05;
+            p.params[3] = 0xA1;
+            assert_eq!(p.scheduled_finish_in_minutes(), None, "1441 is past a day");
+        }
+
+        #[test]
+        fn program_names() {
+            let names: Vec<String> = (0..=5u8).map(rice_cooker_program_name).collect();
+            assert_eq!(
+                names,
+                ["Standby", "Rice", "Saute", "Steam", "Slow Cook", "DIY"]
+            );
+            assert_eq!(rice_cooker_program_name(9), "Program 9");
+        }
+
+        /// Keep Warm arrives as program 0 with phase 8, and only that
+        /// pairing: program 0 in any other phase stays Standby, and a
+        /// program that reports phase 8 keeps its own name.
+        #[test]
+        fn keep_warm_is_program_0_in_phase_8() {
+            assert_eq!(rice_cooker_state_name(0, Some(8)), "Keep Warm");
+            assert_eq!(rice_cooker_state_name(0, Some(0)), "Standby");
+            assert_eq!(rice_cooker_state_name(0, Some(1)), "Standby");
+            assert_eq!(rice_cooker_state_name(0, None), "Standby");
+            assert_eq!(rice_cooker_state_name(3, Some(8)), "Steam");
+            assert_eq!(rice_cooker_state_name(3, Some(1)), "Steam");
+            assert_eq!(rice_cooker_state_name(9, None), "Program 9");
         }
     }
 
     mod video_mode {
         use super::*;
 
-        /// `33 05 00 01 00 64` = whole screen, movie style, full saturation:
-        /// the frame lasswellt/govee-homeassistant#187 verified on an H605C
-        /// over AWS IoT `ptReal`; XOR checksum 0x53.
+        /// `33 05 00 01 00 64` = whole screen, movie style, full saturation,
+        /// the frame used in lasswellt/govee-homeassistant#187; XOR checksum
+        /// 0x53.
         #[test]
         fn whole_screen_movie_full_saturation() {
             assert_eq!(
