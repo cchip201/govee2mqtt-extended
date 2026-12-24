@@ -553,6 +553,36 @@ mod test {
         }
     }
 
+    /// The fork's Program Control select is published for a rice cooker with
+    /// its command topic and the six program names, and the topic is among
+    /// those the command gate checks. A merge that drops the entity leaves
+    /// the route registered and the control gone from Home Assistant.
+    #[tokio::test]
+    async fn a_rice_cooker_publishes_the_program_control_select() {
+        let cooker = ServiceDevice::new("H7180", "16:03:AA:BB:CC:DD:EE:FF");
+        let state: StateHandle = Arc::new(State::new());
+        let mut entities = EntityList::new();
+        enumerate_entities_for_device(&cooker, &state, &mut entities)
+            .await
+            .expect("enumeration must not fail");
+        assert!(entities.is_complete());
+        let payloads = entities.discovery_payloads().unwrap();
+        let select = payloads
+            .iter()
+            .find(|payload| payload["name"] == "Program Control")
+            .expect("the Program Control select is published for an H7180");
+        let command_topic = format!(
+            "gv2mqtt/{}/set-cooker-program",
+            crate::service::hass::topic_safe_id(&cooker)
+        );
+        assert_eq!(select["command_topic"], command_topic);
+        assert_eq!(
+            select["options"],
+            serde_json::json!(["Standby", "Rice", "Saute", "Steam", "Slow Cook", "DIY"])
+        );
+        assert!(entities.command_topics().unwrap().contains(&command_topic));
+    }
+
     #[tokio::test]
     async fn failed_scene_lookup_keeps_a_lights_published_effects() {
         let mut fixture = crate::platform_api::test::SceneCatalogFixture::new(&[], vec![]).await;
