@@ -1361,6 +1361,44 @@ a3 ff 05 0a 0f 06 0c 12 07 0e 15 00 00 00 00 00 00 00 00 58
             assert_eq!(rice_cooker_state_name(3, Some(1)), "Steam");
             assert_eq!(rice_cooker_state_name(9, None), "Program 9");
         }
+
+        /// The Program Control select sends `33 05 00 <program>`, padded to
+        /// 19 bytes and closed with the XOR checksum. A different prefix or
+        /// checksum would send the heating appliance a frame it never asked
+        /// for, so the bytes are pinned. Program 0 is the stop frame.
+        #[test]
+        fn set_program_frame_is_the_write_mirror_with_a_checksum() {
+            let frame = |program: u8| {
+                let mut bytes = vec![0u8; 20];
+                bytes[0] = 0x33;
+                bytes[1] = 0x05;
+                bytes[3] = program;
+                bytes[19] = 0x33 ^ 0x05 ^ program;
+                vec![data_encoding::BASE64.encode(&bytes)]
+            };
+            assert_eq!(rice_cooker_set_program_command(3).base64(), frame(3));
+            assert_eq!(rice_cooker_set_program_command(0).base64(), frame(0));
+        }
+
+        /// Only an option the select offers may become a program id: anything
+        /// else, including the display-only `Keep Warm` and the `Program 9`
+        /// name of an unknown id, must not be sent as a guessed opcode.
+        #[test]
+        fn program_names_round_trip_and_an_unknown_option_is_refused() {
+            for program in 0..=5u8 {
+                assert_eq!(
+                    rice_cooker_program_id(&rice_cooker_program_name(program)),
+                    Some(program)
+                );
+            }
+            assert_eq!(rice_cooker_program_id("Program 9"), None);
+            assert_eq!(rice_cooker_program_id("Keep Warm"), None);
+            assert_eq!(rice_cooker_program_id(""), None);
+            assert_eq!(
+                rice_cooker_program_options(),
+                ["Standby", "Rice", "Saute", "Steam", "Slow Cook", "DIY"]
+            );
+        }
     }
 
     mod video_mode {

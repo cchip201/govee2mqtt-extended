@@ -1550,6 +1550,31 @@ pub(super) mod tests {
         }
     }
 
+    /// The program route is a gated control: a rice cooker advertises it, and
+    /// an appliance without the select must not reach the handler.
+    #[tokio::test]
+    async fn command_gate_passes_the_cooker_program_route_only_for_a_cooker() {
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        {
+            let _ = state.device_mut("H7180", "16:03:AA:BB:CC:DD:EE:FF").await;
+        }
+        let cooker = state
+            .resolve_device_read_only("16:03:AA:BB:CC:DD:EE:FF")
+            .await
+            .unwrap();
+        let topic = format!("gv2mqtt/{}/set-cooker-program", topic_safe_id(&cooker));
+        ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .expect("a rice cooker advertises its program control");
+
+        let (state, humidifier) = state_with_fixture_device("H7141").await;
+        let topic = format!("gv2mqtt/{}/set-cooker-program", topic_safe_id(&humidifier));
+        let err = ensure_entity_command_is_advertised(&state, &topic)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("does not advertise"));
+    }
+
     #[tokio::test]
     async fn command_gate_preserves_explicit_advanced_routes() {
         let state: StateHandle = Arc::new(crate::service::state::State::new());
