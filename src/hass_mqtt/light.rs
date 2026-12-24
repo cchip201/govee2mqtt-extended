@@ -1,5 +1,10 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::command_routes::{
+    instantiate_route, LIGHT_COMMAND_ROUTE, LIGHT_SEGMENT_COMMAND_ROUTE,
+};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
 use crate::platform_api::DeviceType;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{
@@ -18,7 +23,7 @@ pub struct LightConfig {
     pub base: EntityConfig,
     pub schema: String,
 
-    pub command_topic: String,
+    pub command_topic: crate::hass_mqtt::command_routes::CommandTopic,
     /// The docs say that this is optional, but hass errors out if
     /// it is not passed
     pub state_topic: String,
@@ -58,10 +63,17 @@ pub struct DeviceLight {
     light: LightConfig,
     device_id: String,
     state: StateHandle,
+    /// The scene lookup failed, so `effect_list` is not the device's real list
+    /// and this config must not replace the one already published.
+    pub(crate) effects_unavailable: bool,
 }
 
 #[async_trait]
 impl EntityInstance for DeviceLight {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("light", &self.light.base, &self.light)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.light.publish(state, client).await
     }
@@ -133,15 +145,28 @@ impl DeviceLight {
         state: &StateHandle,
         segment: Option<u32>,
     ) -> anyhow::Result<Self> {
+        Self::for_device_with_scene_fetch(device, state, segment, true).await
+    }
+
+    pub(crate) async fn for_device_with_scene_fetch(
+        device: &ServiceDevice,
+        state: &StateHandle,
+        segment: Option<u32>,
+        fetch_scenes: bool,
+    ) -> anyhow::Result<Self> {
         let quirk = device.resolve_quirk();
         let device_type = device.device_type();
 
+        let id = topic_safe_id(device);
         let command_topic = match segment {
-            None => format!("gv2mqtt/light/{id}/command", id = topic_safe_id(device)),
-            Some(seg) => format!(
-                "gv2mqtt/light/{id}/command/{seg}",
-                id = topic_safe_id(device)
-            ),
+            None => instantiate_route(LIGHT_COMMAND_ROUTE, &[("id", &id)])?,
+            Some(seg) => {
+                let seg = seg.to_string();
+                instantiate_route(
+                    LIGHT_SEGMENT_COMMAND_ROUTE,
+                    &[("id", &id), ("segment", &seg)],
+                )?
+            }
         };
 
         let icon = match segment {
@@ -157,10 +182,10 @@ impl DeviceLight {
         let availability_topic = availability_topic();
         let unique_id = format!(
             "gv2mqtt-{id}{seg}",
-            id = topic_safe_id(device),
             seg = segment.map(|n| format!("-{n}")).unwrap_or_default()
         );
 
+        let mut effects_unavailable = false;
         let effect_list = if segment.is_some() {
             vec![]
         } else {
@@ -171,11 +196,16 @@ impl DeviceLight {
             if disable_effects {
                 vec![]
             } else {
-                let mut scenes = match state.device_list_scenes(device).await {
-                    Ok(scenes) => scenes,
-                    Err(err) => {
-                        log::error!("Unable to list scenes for {device}: {err:#}");
-                        vec![]
+                let mut scenes = if !fetch_scenes {
+                    device.cached_scene_names()
+                } else {
+                    match state.device_list_scenes(device).await {
+                        Ok(scenes) => scenes,
+                        Err(err) => {
+                            log::error!("Unable to list scenes for {device}: {err:#}");
+                            effects_unavailable = true;
+                            vec![]
+                        }
                     }
                 };
 
@@ -226,7 +256,18 @@ impl DeviceLight {
 
         let name = match segment {
             Some(n) => Some(format!("Segment {:03}", n + 1)),
-            None if device_type == DeviceType::Humidifier => Some("Night Light".to_string()),
+            // An appliance's light is its night light, not the appliance. Left
+            // unnamed it inherits the bare device name and collides with the
+            // entity that IS the appliance -- a humidifier, or now a fan or
+            // purifier. The H7124 purifier is exactly this: RGB nightlight
+            // plus a fan entity on one device.
+            None if matches!(
+                device_type,
+                DeviceType::Humidifier | DeviceType::Fan | DeviceType::AirPurifier
+            ) =>
+            {
+                Some("Night Light".to_string())
+            }
             None => None,
         };
 
@@ -258,12 +299,72 @@ impl DeviceLight {
             },
             device_id: device.id.to_string(),
             state: state.clone(),
+            effects_unavailable,
         })
     }
 }
 
 #[cfg(test)]
 mod test {
+    /// An appliance's light is its NIGHT light, not the appliance. Left unnamed
+    /// it inherits the bare device name and renders with the same friendly name
+    /// as the entity that actually IS the appliance. The H7124 purifier is
+    /// exactly this shape: an RGB nightlight alongside a fan entity.
+    #[tokio::test]
+    async fn an_appliances_light_is_named_night_light() {
+        for device_type in [
+            crate::platform_api::DeviceType::Humidifier,
+            crate::platform_api::DeviceType::Fan,
+            crate::platform_api::DeviceType::AirPurifier,
+        ] {
+            assert_eq!(
+                night_light_name_for(device_type.clone()).await.as_deref(),
+                Some("Night Light"),
+                "{device_type:?} carries a night light, not a primary light"
+            );
+        }
+    }
+
+    /// A real light keeps the bare device name; it IS the device.
+    #[tokio::test]
+    async fn a_light_device_keeps_the_device_name() {
+        assert_eq!(
+            night_light_name_for(crate::platform_api::DeviceType::Light).await,
+            None
+        );
+    }
+
+    async fn night_light_name_for(device_type: crate::platform_api::DeviceType) -> Option<String> {
+        use crate::service::state::{SceneCatalogCache, State};
+        use std::sync::Arc;
+
+        const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
+        let mut device = ServiceDevice::new("H7124", DEVICE_ID);
+        device.http_device_info = Some(crate::platform_api::HttpDeviceInfo {
+            sku: "H7124".to_string(),
+            device: DEVICE_ID.to_string(),
+            device_name: "Test".to_string(),
+            device_type,
+            capabilities: vec![],
+        });
+
+        let state: StateHandle = Arc::new(State::new());
+        {
+            let mut canonical = state.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        }
+
+        DeviceLight::for_device(&device, &state, None)
+            .await
+            .unwrap()
+            .light
+            .base
+            .name
+    }
+
     use super::*;
 
     fn light_config_with_color_modes(modes: Vec<String>) -> LightConfig {
@@ -279,7 +380,8 @@ mod test {
                 icon: None,
             },
             schema: "json".to_string(),
-            command_topic: "govee/cmd".to_string(),
+            command_topic: instantiate_route(LIGHT_COMMAND_ROUTE, &[("id", "test")])
+                .expect("registered test route"),
             state_topic: "govee/state".to_string(),
             optimistic: false,
             supported_color_modes: modes,
@@ -319,6 +421,50 @@ mod test {
         assert_eq!(
             json.get("supported_color_modes"),
             Some(&serde_json::json!(["rgb", "color_temp"])),
+        );
+    }
+
+    // H9999 is deliberately absent from the quirk table (see
+    // hass_mqtt::enumerator's tests), so this fixture exercises only the
+    // route-substitution logic, not quirk-derived behavior.
+    const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
+    const SKU: &str = "H9999";
+
+    /// `hass.rs` only subscribes to `LIGHT_COMMAND_ROUTE` and
+    /// `LIGHT_SEGMENT_COMMAND_ROUTE`. Unlike `light_config_with_color_modes`
+    /// above (which hand-builds a `LightConfig` with a throwaway
+    /// `CommandTopic`), this drives the real `DeviceLight::for_device`
+    /// constructor and its `match segment { .. }` branch, so a swapped route
+    /// or param name for either the whole-light or per-segment case would
+    /// fail here.
+    #[tokio::test]
+    async fn for_device_command_topics_match_their_registered_routes() {
+        let device = ServiceDevice::new(SKU, DEVICE_ID);
+        let state: StateHandle = std::sync::Arc::new(crate::service::state::State::new());
+        {
+            let mut canonical = state.device_mut(&device.sku, &device.id).await;
+            canonical.set_scene_catalog(crate::service::state::SceneCatalogCache {
+                platform_signature: None,
+                categories: vec![],
+            });
+        }
+
+        let id = topic_safe_id(&device);
+
+        let whole = DeviceLight::for_device(&device, &state, None)
+            .await
+            .expect("a plain light must build");
+        assert_eq!(
+            whole.light.command_topic.as_str(),
+            format!("gv2mqtt/light/{id}/command")
+        );
+
+        let segment = DeviceLight::for_device(&device, &state, Some(3))
+            .await
+            .expect("a segmented light must build");
+        assert_eq!(
+            segment.light.command_topic.as_str(),
+            format!("gv2mqtt/light/{id}/command/3")
         );
     }
 }

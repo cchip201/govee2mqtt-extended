@@ -52,6 +52,12 @@ No Govee credentials or hardware are needed to smoke-test this. The bridge conne
 MQTT, publishes Home Assistant discovery for its own service device, and serves the web
 UI; the device list stays empty, which is expected.
 
+With a live Govee account, build with `--release`. The debug profile turns on
+`serde(deny_unknown_fields)` for the undocumented API's device-list types
+(`src/undoc_api.rs`), so a debug `cargo run` fails at startup as soon as Govee adds a
+field, while release builds, which are what users run, accept it. A device-list parse
+error from a debug build is not evidence that the release is broken.
+
 - **MQTT layout.** Discovery goes under the `homeassistant/` prefix (`--hass-discovery-prefix`).
   The bridge's own topics use `gv2mqtt/` — availability at `gv2mqtt/availability`, commands
   like `gv2mqtt/purge-caches`. Watch it all with `mosquitto_sub -h 127.0.0.1 -t '#' -v`.
@@ -66,7 +72,32 @@ UI; the device list stays empty, which is expected.
 
 ## CI
 
-PRs must pass `cargo build`, `cargo clippy -- -D warnings`, `cargo test`, and `cargo fmt --check` (see `.github/workflows/pr.yml`).
+PRs must pass `cargo build`, `cargo clippy -- -D warnings`, `cargo test`, and `cargo fmt --check` (see `.github/workflows/pr.yml`), plus the public-content job in the same workflow (`scripts/check_public_content.py --all`, its unit tests, and a pinned gitleaks scan) and the editorial lint of the PR body (`.github/workflows/pr-body-lint.yml`, patterns in `scripts/lint-patterns.sh`, read from the base branch).
+
+## Public content boundary
+
+For direct public-content checks, install the pinned parser in an isolated environment:
+
+```sh
+python3 -m venv .venv-public-content
+.venv-public-content/bin/python -m pip install --require-hashes -r scripts/requirements-public-content.txt
+.venv-public-content/bin/python scripts/check_public_content.py --all
+.venv-public-content/bin/python -m unittest scripts/test_check_public_content.py
+```
+
+The public-content pre-commit hook manages its own parser environment. CI installs
+candidate test dependencies separately from the guard dependencies on the base branch.
+
+This is a public repository. `CONTRIBUTING.md` (section "Public content") lists what never
+goes in: private network addresses, device identifiers, home-directory paths, personal
+e-mail addresses, and the names, commands and stage vocabulary of internal review or
+coding tools. Evidence under `proof/` records what ran and what it found, not which tool
+found it.
+
+The engineering backlog is private and lives outside the repository. `TODOS.md` at the
+repository root is a gitignored symlink to it: read it through the link, edit it at the
+link's target, and never force-add it. Tools that insist on committing `TODOS.md` are
+wrong for this repository; the public list is `ROADMAP.md`.
 
 The fork also runs Claude Code CI (`.github/workflows/claude.yml`).
 
@@ -97,8 +128,11 @@ reads it back out of the file. Supervisor pulls
 **The add-on copies its binary out of the standalone `govee2mqtt` image, and the release
 job pins which one.** `addon/Dockerfile` takes `ARG GOVEE_IMAGE`, defaulting to
 `:latest`; the `addon` job overrides it with `ghcr.io/florianhorner/govee2mqtt:${{ github.ref_name }}`.
-That pin matters because the `merge` job only refreshes `latest` on `main`, so a tag build
-reading `:latest` would package whatever `main` last published rather than the tagged
+That pin matters because `latest` is a moving tag. The `enable=` line in `build.yml`
+restricts the explicit `latest` entry to `main`, but `docker/metadata-action`'s default
+`latest=auto` flavour still wrote `govee2mqtt:latest` on the 2026.09.16 tag build (the
+merge job's "Docker tags" output listed both the tag and `latest`), so a tag build
+reading `:latest` would package whatever was published last rather than the tagged
 commit. The job passes and the image is signed either way, so nothing flags the mismatch.
 
 The two image families take their tags from different places: the standalone
@@ -111,9 +145,40 @@ diverged before (git tag `2026.03.22` published `govee2mqtt-amd64:2026.03.22-ba2
 default, which is the path a Supervisor local build takes. A green `test-addon` does not
 cover the publish path, which runs only on a tag.
 
+### Preparing a release
+
+Run release preparation from an attached, non-`main` branch whose `HEAD` matches
+remote `main`. The local `main` branch may be stale.
+
+```bash
+./scripts/prepare-release.sh --check
+./scripts/prepare-release.sh --prepare --expected-head "$(git rev-parse HEAD)"
+```
+
+`--prepare` runs the Rust and Python gates, then creates one local commit containing only
+`addon/config.yaml` and `addon/CHANGELOG.md`. It creates no tag and makes no external write.
+The current `addon/config.yaml` version selects the changelog baseline, so an unrelated
+or abandoned `20*` tag cannot truncate the generated notes.
+
+1. Open the metadata PR and wait for CI to pass. Keep it unmerged so the add-on does not
+   advertise a version before its images exist.
+2. After explicit publication approval, confirm that the PR contains exactly the
+   two metadata files, `origin/main` is still the candidate, the tag is absent, and every
+   push URL is owned.
+3. Create and push only the printed tag. Do not use `git push --tags`.
+4. Wait for both tag-only architecture jobs to pass and confirm that both versioned images
+   exist. Then merge the metadata PR and publish the curated GitHub Release.
+
+On a tag event, `build.yml` runs `scripts/validate-release-publication.sh` before any
+registry-writing job. It requires the remote tag to resolve to the checked-out commit and
+that commit to remain at the head of remote `main`. The workflow pins `actions/checkout` to
+v6.0.3's commit and leaves its `ref` input unset so the action verifies the fetched tag ref
+against the immutable event SHA. The add-on job binds `TAG_NAME` to `github.ref_name` before
+rewriting `addon/config.yaml`. Keep these checks before registry writes.
+
 ## Pre-commit Hooks
 
-The repo includes `.pre-commit-config.yaml` with local hooks for `cargo fmt` and `cargo clippy`. To enable:
+The repo includes `.pre-commit-config.yaml` with local hooks for `cargo fmt`, `cargo clippy`, a docs-only warning, and the public-content check on staged files. To enable:
 
 ```bash
 pip install pre-commit
@@ -123,15 +188,14 @@ pre-commit install
 <!-- BEGIN: commit-message-standards (managed by bootstrap-repo.sh — do not hand-edit) -->
 ## Commit message standards
 
-This repo follows the [engineering-standards commit-message spec](https://github.com/florianhorner/engineering-standards/blob/main/specs/commit-message-spec.md).
+Use Conventional Commits: `type(scope): subject`, with a subject of at most
+72 characters and no trailing period. The title of a pull request opened by a
+dependency bot may be longer.
+For `feat` commits with >50 lines changed, add a `Why:` line to the body; this
+is a convention and CI does not fail without it. The trusted CI workflow runs
+`.config/commit-lint/validate-trusted.py` and `.config/commit-lint/validate-pr.sh` from
+the default branch. PR history is data; PR files are never executed. Policy
+changes take effect after merge. Check a message before pushing with
+`bash .config/commit-lint/commit-msg <message-file>`.
 
-**Quick rule:** Conventional Commits (`type(scope): subject`, ≤72 chars). A `Why:` body line is REQUIRED when type is `feat` AND >50 lines changed; otherwise optional.
-
-**Local invocation:** Use the `/commit` skill in Claude Code / Conductor. Default behavior is dry-run (drafts a message and shows the validator output without committing); pass `--commit` to actually create the commit. Manual `git commit` works too — the local `commit-msg` hook validates either path.
-
-**Per-repo cheat sheet:** [`./CONTRIBUTING.md`](./CONTRIBUTING.md) carries the 30-second cheat sheet, good/bad examples, banned patterns, exempt subjects, bot allowlist, and bypass policy. It is self-sufficient for cloud agents (Claude Code Cloud, Codex web) that only see repo-local files.
-
-**Machine-readable rules:** [`.config/commit-rules.json`](.config/commit-rules.json) is a SHA-pinned vendored copy of the upstream `commit-rules.json`. The validator binary, commit-msg hook, and CI workflow all read this file. Do not hand-edit — re-run `bootstrap-repo.sh` to refresh.
-
-**Bypass:** `git commit --no-verify` requires a `Policy-Override: <reason>` trailer to pass CI. Logged to `~/.commit-bypass.log` by the pre-push hook.
 <!-- END: commit-message-standards -->

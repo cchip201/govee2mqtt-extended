@@ -66,6 +66,13 @@ still the setting to fill in. Do **not** follow the "remove your Govee API
 credentials" suggestion that appears further down that log message — that
 disables cloud control entirely and is not the fix for a 2FA prompt.
 
+**More than one email.** Two emails can arrive close together, because parts of
+Govee2MQTT such as Tap-to-Run and device discovery can sign in at the same
+moment, and Purge Caches clears the 15-minute request record. Until you restart
+with a code, a running bridge asks for a new one about every 20 minutes, and
+each new email makes the previous code invalid.
+Use the code from the newest email; the earlier one no longer works.
+
 > **Note on token refresh:** Govee's session tokens last days, sometimes weeks.
 > When a later login requires 2FA, repeat the steps above. If Home Assistant
 > stops seeing Govee devices, check the add-on logs for status 454 or 455.
@@ -229,6 +236,8 @@ effect, send `effect` on its own.
 
 The number entity is the supported interface; these are the topics behind it,
 for driving the bridge directly over MQTT rather than through Home Assistant.
+Only devices that show the Music Sensitivity entity accept these commands; for any
+other device the command is ignored and the add-on log names the refused topic.
 
 |Topic|Direction|Payload|
 |-----|---------|-------|

@@ -2,7 +2,8 @@ use crate::ble::{NotifyHumidifierNightlightParams, NotifyRiceCookerProgramParams
 use crate::commands::serve::POLL_INTERVAL;
 use crate::lan_api::{DeviceColor, DeviceStatus as LanDeviceStatus, LanDevice};
 use crate::platform_api::{
-    DeviceCapability, DeviceCapabilityState, DeviceType, HttpDeviceInfo, HttpDeviceState,
+    DeviceCapability, DeviceCapabilityKind, DeviceCapabilityState, DeviceType, HttpDeviceInfo,
+    HttpDeviceState,
 };
 use crate::service::quirks::{resolve_quirk, Quirk, BULB};
 use crate::service::state::SceneCatalogCache;
@@ -11,6 +12,37 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::time::Instant;
+
+/// A colour or colour temperature the bridge sent over the Platform API or
+/// AWS IoT, which the device has not necessarily reported back yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PendingColor {
+    Rgb(DeviceColor),
+    Kelvin(u32),
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VideoPowerOff {
+    #[default]
+    Idle,
+    Sending(Instant),
+    Retry(Instant),
+}
+
+impl VideoPowerOff {
+    fn predates(self, requested: Instant) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Sending(started) | Self::Retry(started) => requested > started,
+        }
+    }
+}
+
+/// The newest of several observation times.
+fn newest(times: [Option<DateTime<Utc>>; 3]) -> Option<DateTime<Utc>> {
+    times.into_iter().flatten().max()
+}
 
 #[derive(Default, Clone, Debug)]
 pub struct Device {
@@ -27,6 +59,11 @@ pub struct Device {
 
     pub http_device_info: Option<HttpDeviceInfo>,
     pub last_http_device_update: Option<DateTime<Utc>>,
+    /// When Govee sent the Platform device list that last reported this
+    /// device (milliseconds since the Unix epoch). Discovery removes a
+    /// control only after two such lists in a row leave it out; a cached
+    /// copy of the same list keeps the same time.
+    pub http_device_list_fetched_at_ms: Option<u64>,
 
     pub http_device_state: Option<HttpDeviceState>,
     pub last_http_device_state_update: Option<DateTime<Utc>>,
@@ -43,6 +80,15 @@ pub struct Device {
     /// forward, so it cannot serve as the mode observation time.
     /// Stamped by the IoT subscriber merge (see service/iot.rs).
     pub last_iot_mode_update: Option<DateTime<Utc>>,
+    /// When an IoT packet last carried the power state itself (`onOff`,
+    /// `brightness`, `color` or `colorTemInKelvin`). Every IoT packet
+    /// re-stamps `last_iot_device_status_update`, including ones whose merge
+    /// carries the cached power state forward, so that stamp cannot say when
+    /// power was last observed. Stamped by the IoT subscriber merge.
+    pub last_iot_power_update: Option<DateTime<Utc>>,
+    /// When an IoT packet last carried the colour (`color` or
+    /// `colorTemInKelvin`). Stamped by the IoT subscriber merge.
+    pub last_iot_color_update: Option<DateTime<Utc>>,
 
     pub nightlight_state: Option<NotifyHumidifierNightlightParams>,
     pub target_humidity_percent: Option<u8>,
@@ -57,6 +103,11 @@ pub struct Device {
     pub rice_cooker_params: Option<NotifyRiceCookerProgramParams>,
 
     pub last_polled: Option<DateTime<Utc>>,
+    /// Consecutive Platform poll attempts without a successful response.
+    pub platform_poll_failures: u32,
+    /// Earliest time the next Platform poll may start after a failed or
+    /// in-flight attempt. Cleared by a successful poll.
+    pub platform_poll_retry_at: Option<DateTime<Utc>>,
 
     /// The scene the bridge last applied to this device. Govee never reports the
     /// live scene, so this is the bridge's own record. Cleared only when the bridge
@@ -64,6 +115,8 @@ pub struct Device {
     active_scene: Option<String>,
     /// Cached scene catalog to avoid repeated API calls during state notifications
     scene_catalog_cache: Option<SceneCatalogCache>,
+    /// Set while Govee's list of DIY scenes cannot be fetched: when to ask again.
+    pub diy_scenes_retry_at: Option<DateTime<Utc>>,
 
     /// Sensitivity applied the next time a `Music:` effect is selected.
     ///
@@ -82,9 +135,23 @@ pub struct Device {
     /// Whether the bridge last put this device into video (camera sync)
     /// mode. Govee reports nothing for it: the Platform API's
     /// `dreamViewToggle` state is empty and the IoT status keeps the last
-    /// colour and `mode` (H605C, 2026-11-12), so this latch is the only
+    /// colour and `mode` (H605C), so this latch is the only
     /// record. `None` until the bridge has sent either direction.
     video_mode: Option<bool>,
+
+    /// The last power command the bridge sent that the device has not
+    /// necessarily reported back: whether it asked for on, and when. The
+    /// Platform API and AWS IoT power commands return before the device's own
+    /// report catches up (the bridge polls the Platform API five seconds
+    /// later), so for that long the reported state still shows the old power
+    /// state. See [`Device::is_powered_off`].
+    power_command: Option<(bool, DateTime<Utc>)>,
+
+    /// The last colour or colour temperature the bridge sent, and when. It
+    /// is kept for the same reason as `power_command`.
+    color_command: Option<(PendingColor, DateTime<Utc>)>,
+
+    pub(super) video_power_off: VideoPowerOff,
 }
 
 impl std::fmt::Display for Device {
@@ -221,6 +288,22 @@ impl Device {
         self.last_polled.replace(Utc::now());
     }
 
+    /// Record a Platform poll attempt before sending it. Until a success
+    /// clears it, retries back off from 60 seconds up to the poll interval.
+    pub fn note_platform_poll_attempt(&mut self) {
+        self.platform_poll_failures = self.platform_poll_failures.saturating_add(1);
+        let exponent = self.platform_poll_failures.saturating_sub(1).min(10);
+        let delay = (chrono::Duration::seconds(60) * (1i32 << exponent))
+            .min(self.preferred_poll_interval());
+        self.platform_poll_retry_at = Some(Utc::now() + delay);
+    }
+
+    pub fn note_platform_poll_success(&mut self) {
+        self.platform_poll_failures = 0;
+        self.platform_poll_retry_at = None;
+        self.set_last_polled();
+    }
+
     pub fn set_nightlight_state(&mut self, params: NotifyHumidifierNightlightParams) {
         self.nightlight_state.replace(params);
     }
@@ -260,6 +343,17 @@ impl Device {
 
     /// Update the LAN device status information
     pub fn set_lan_device_status(&mut self, status: LanDeviceStatus) -> bool {
+        self.set_lan_device_status_from_query(status, Instant::now())
+    }
+
+    pub(crate) fn set_lan_device_status_from_query(
+        &mut self,
+        status: LanDeviceStatus,
+        requested: Instant,
+    ) -> bool {
+        if !status.on && self.video_power_off.predates(requested) {
+            self.video_power_off = VideoPowerOff::Idle;
+        }
         let changed = self
             .lan_device_status
             .as_ref()
@@ -272,9 +366,24 @@ impl Device {
     }
 
     pub fn set_iot_device_status(&mut self, status: LanDeviceStatus) {
+        if !status.on && self.last_iot_power_update > self.last_iot_device_status_update {
+            self.video_power_off = VideoPowerOff::Idle;
+        }
         self.iot_device_status.replace(status);
         self.last_iot_device_status_update.replace(Utc::now());
-        self.clear_scene_if_light_powered_off(self.compute_iot_device_state());
+        // Without a native nightlight report, an appliance IoT packet says
+        // nothing about the light: master power is separate, and the nightlight
+        // state it carries over from the last Platform poll is not new evidence.
+        // Clearing on it would drop a scene the bridge applied after that poll;
+        // the next Platform poll clears it if the light is really off.
+        let carried_nightlight = self.device_type() != DeviceType::Light
+            && self.nightlight_state.is_none()
+            && self
+                .compute_http_device_state()
+                .is_some_and(|state| state.light_on.is_some());
+        if !carried_nightlight {
+            self.clear_scene_if_light_powered_off(self.compute_iot_device_state());
+        }
     }
 
     pub fn set_http_device_info(&mut self, info: HttpDeviceInfo) {
@@ -282,7 +391,23 @@ impl Device {
         self.last_http_device_update.replace(Utc::now());
     }
 
+    #[cfg(test)]
     pub fn set_http_device_state(&mut self, state: HttpDeviceState) {
+        self.set_http_device_state_from_poll(state, Instant::now());
+    }
+
+    pub(super) fn set_http_device_state_from_poll(
+        &mut self,
+        state: HttpDeviceState,
+        requested: Instant,
+    ) {
+        if self.video_power_off.predates(requested)
+            && state
+                .capability_by_instance("powerSwitch")
+                .is_some_and(|cap| cap.state["value"] == 0)
+        {
+            self.video_power_off = VideoPowerOff::Idle;
+        }
         self.http_device_state.replace(state);
         self.last_http_device_state_update.replace(Utc::now());
         self.clear_scene_if_light_powered_off(self.compute_http_device_state());
@@ -304,17 +429,37 @@ impl Device {
         let updated = self.last_iot_device_status_update?;
         let status = self.iot_device_status.as_ref()?;
 
+        // Most appliance IoT packets omit their separate nightlight. Keep its
+        // last Platform observation (power, brightness and colour) until the
+        // next poll; the master's power state says nothing about the light.
+        let platform_nightlight =
+            if self.device_type() != DeviceType::Light && self.nightlight_state.is_none() {
+                self.compute_http_device_state()
+                    .filter(|state| state.light_on.is_some())
+            } else {
+                None
+            };
+
         Some(DeviceState {
             on: status.on,
             light_on: if self.device_type() == DeviceType::Light {
                 Some(status.on)
             } else {
-                self.nightlight_state.as_ref().map(|s| s.on)
+                self.nightlight_state
+                    .as_ref()
+                    .map(|s| s.on)
+                    .or_else(|| platform_nightlight.as_ref().and_then(|s| s.light_on))
             },
             online: None,
-            brightness: status.brightness,
-            color: status.color,
-            kelvin: status.color_temperature_kelvin,
+            brightness: platform_nightlight
+                .as_ref()
+                .map_or(status.brightness, |s| s.brightness),
+            color: platform_nightlight
+                .as_ref()
+                .map_or(status.color, |s| s.color),
+            kelvin: platform_nightlight
+                .as_ref()
+                .map_or(status.color_temperature_kelvin, |s| s.kelvin),
             scene: self.active_scene.clone(),
             mode: status.mode,
             mode_updated: status.mode.and(self.last_iot_mode_update),
@@ -461,6 +606,18 @@ impl Device {
         self.scene_catalog_cache.as_ref()
     }
 
+    pub(crate) fn cached_scene_names(&self) -> Vec<String> {
+        crate::service::state::sort_and_dedup_scenes(
+            self.scene_catalog_cache()
+                .into_iter()
+                .flat_map(|cache| &cache.categories)
+                .flat_map(|category| &category.scenes)
+                .filter(|scene| !scene.name.is_empty())
+                .map(|scene| scene.name.clone())
+                .collect(),
+        )
+    }
+
     /// Caches the scene catalog for this device
     pub fn set_scene_catalog(&mut self, catalog: SceneCatalogCache) {
         self.scene_catalog_cache = Some(catalog);
@@ -470,6 +627,16 @@ impl Device {
     /// MQTT cache-purge button, which otherwise only clears the on-disk cache.
     pub fn clear_scene_catalog(&mut self) {
         self.scene_catalog_cache = None;
+    }
+
+    /// Whether the cached scene catalog lacks the DIY scenes. A complete catalog
+    /// fetched before they failed is kept, with its signature.
+    pub fn scene_catalog_lacks_diy(&self) -> bool {
+        self.diy_scenes_retry_at.is_some()
+            && self
+                .scene_catalog_cache
+                .as_ref()
+                .is_some_and(|catalog| catalog.platform_signature.is_none())
     }
 
     /// Records the active scene name the bridge just applied, or clears it.
@@ -496,6 +663,47 @@ impl Device {
     /// The bridge's own record of video mode; `None` until it has sent one.
     pub fn video_mode(&self) -> Option<bool> {
         self.video_mode
+    }
+
+    /// Record a power command the device accepted, so that the next command
+    /// can tell the light is off before the device has reported it.
+    pub fn set_power_command(&mut self, on: bool) {
+        self.power_command = Some((on, Utc::now()));
+    }
+
+    /// Record a colour or colour temperature command the device accepted. A
+    /// colour write also powers a light on, so that counts as a power command.
+    pub fn set_color_command(&mut self, color: PendingColor) {
+        let now = Utc::now();
+        self.color_command = Some((color, now));
+        self.power_command = Some((true, now));
+    }
+
+    /// Whether the device is off, from whichever is newer: its last explicit
+    /// report of power or the last power command the bridge sent it. `None`
+    /// when it has neither.
+    pub fn is_powered_off(&self) -> Option<bool> {
+        let observed = newest([
+            self.last_lan_device_status_update,
+            self.last_http_device_state_update,
+            self.last_iot_power_update,
+        ]);
+        match self.power_command {
+            Some((on, sent)) if observed.is_none_or(|seen| sent >= seen) => Some(!on),
+            _ => self.device_state().map(|state| !state.on),
+        }
+    }
+
+    /// The colour the bridge last sent, unless the device has reported a
+    /// colour since. `None` when the reported state is the one to use.
+    pub fn pending_color(&self) -> Option<PendingColor> {
+        let (color, sent) = self.color_command?;
+        let observed = newest([
+            self.last_lan_device_status_update,
+            self.last_http_device_state_update,
+            self.last_iot_color_update,
+        ]);
+        observed.is_none_or(|seen| sent >= seen).then_some(color)
     }
 
     /// Sensitivity to apply on the next `Music:` effect selection. The fallback
@@ -572,6 +780,20 @@ impl Device {
 
     pub fn pollable_via_lan(&self) -> bool {
         self.lan_device.is_some()
+    }
+
+    /// Whether the device has answered on the LAN lately. `lan_device` is a
+    /// discovery record that is never cleared, so on its own it only says
+    /// the device was once found there, and a UDP command to a device that
+    /// has gone quiet still "succeeds".
+    pub fn answers_on_lan(&self) -> bool {
+        self.lan_device.is_some()
+            && self
+                .last_lan_device_update
+                .into_iter()
+                .chain(self.last_lan_device_status_update)
+                .max()
+                .is_some_and(|heard| Utc::now() - heard < chrono::Duration::minutes(5))
     }
 
     pub fn pollable_via_iot(&self) -> bool {
@@ -699,6 +921,21 @@ impl Device {
         false
     }
 
+    /// Whether the device can have scenes: it lists a scene or mode
+    /// capability, or its Platform metadata is unknown.
+    pub fn may_have_scenes(&self) -> bool {
+        self.http_device_info.as_ref().is_none_or(|info| {
+            info.capabilities.iter().any(|cap| {
+                matches!(
+                    cap.kind,
+                    DeviceCapabilityKind::DynamicScene
+                        | DeviceCapabilityKind::DynamicSetting
+                        | DeviceCapabilityKind::Mode
+                )
+            })
+        })
+    }
+
     pub fn supports_rgb(&self) -> bool {
         if let Some(quirk) = self.resolve_quirk() {
             return quirk.supports_rgb;
@@ -740,13 +977,153 @@ impl Device {
 mod test {
     use super::*;
 
+    fn purifier_with_nightlight(nightlight_on: Option<bool>) -> Device {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test-data/purifier-h7124.json")).unwrap();
+        let info: HttpDeviceInfo = serde_json::from_value(fixture["data"][0].clone()).unwrap();
+        let mut device = Device::new(&info.sku, &info.device);
+        device.set_http_device_info(info);
+        if let Some(on) = nightlight_on {
+            device.set_http_device_state(HttpDeviceState {
+                sku: device.sku.clone(),
+                device: device.id.clone(),
+                capabilities: vec![DeviceCapabilityState {
+                    kind: crate::platform_api::DeviceCapabilityKind::OnOff,
+                    instance: "nightlightToggle".to_string(),
+                    state: serde_json::json!({"value": i32::from(on)}),
+                }],
+            });
+        }
+        device
+    }
+
+    #[test]
+    fn appliance_iot_preserves_both_platform_nightlight_values() {
+        for nightlight_on in [false, true] {
+            let mut device = purifier_with_nightlight(Some(nightlight_on));
+            let observed = device.last_http_device_state_update.unwrap();
+            device.set_iot_device_status(status_with_mode(None));
+            device.last_iot_device_status_update = Some(observed + chrono::Duration::seconds(1));
+
+            let state = device.device_state().unwrap();
+            assert_eq!(state.source, "AWS IoT API");
+            assert_eq!(state.light_on, Some(nightlight_on));
+            assert_eq!(device.last_http_device_state_update, Some(observed));
+        }
+    }
+
+    #[test]
+    fn appliance_iot_keeps_platform_nightlight_brightness_and_colour() {
+        let mut device = purifier_with_nightlight(Some(true));
+        let caps = &mut device.http_device_state.as_mut().unwrap().capabilities;
+        caps.push(DeviceCapabilityState {
+            kind: crate::platform_api::DeviceCapabilityKind::Range,
+            instance: "brightness".to_string(),
+            state: serde_json::json!({"value": 40}),
+        });
+        caps.push(DeviceCapabilityState {
+            kind: crate::platform_api::DeviceCapabilityKind::ColorSetting,
+            instance: "colorRgb".to_string(),
+            state: serde_json::json!({"value": 0x00ff8000}),
+        });
+        let platform = device.compute_http_device_state().unwrap();
+        assert_eq!(platform.brightness, 40);
+
+        // An IoT packet without nightlight fields carries zero brightness
+        // and black; the Platform values must win until the next poll.
+        device.set_iot_device_status(status_with_mode(None));
+        let state = device.compute_iot_device_state().unwrap();
+        assert_eq!(state.light_on, Some(true));
+        assert_eq!(state.brightness, platform.brightness);
+        assert_eq!(state.color, platform.color);
+        assert_eq!(state.kelvin, platform.kelvin);
+    }
+
+    #[test]
+    fn appliance_iot_update_keeps_a_scene_applied_after_the_last_poll() {
+        // The last poll saw the nightlight off; a scene applied since then
+        // must survive an IoT packet that says nothing about the nightlight.
+        let mut device = purifier_with_nightlight(Some(false));
+        device.set_active_scene(Some("Aurora"));
+        device.set_iot_device_status(status_with_mode(Some(5)));
+        assert_eq!(device.active_scene_name(), Some("Aurora"));
+
+        // The next Platform poll that still reports the light off clears it.
+        let platform = device.http_device_state.clone().unwrap();
+        device.set_http_device_state(platform);
+        assert_eq!(device.active_scene_name(), None);
+    }
+
+    #[test]
+    fn appliance_without_a_nightlight_observation_keeps_it_unknown() {
+        let mut device = purifier_with_nightlight(None);
+        device.set_iot_device_status(status_with_mode(None));
+        assert_eq!(device.compute_iot_device_state().unwrap().light_on, None);
+    }
+
+    #[test]
+    fn native_humidifier_nightlight_report_overrides_platform_fallback() {
+        for native_on in [false, true] {
+            let mut device = purifier_with_nightlight(Some(!native_on));
+            device.sku = "H7160".to_string();
+            device.http_device_info.as_mut().unwrap().device_type = DeviceType::Humidifier;
+            device.set_nightlight_state(NotifyHumidifierNightlightParams {
+                on: native_on,
+                ..Default::default()
+            });
+            device.set_iot_device_status(status_with_mode(None));
+            assert_eq!(
+                device.compute_iot_device_state().unwrap().light_on,
+                Some(native_on)
+            );
+        }
+    }
+
+    #[test]
+    fn light_iot_power_still_overrides_any_platform_or_nightlight_cache() {
+        for on in [false, true] {
+            let mut device = purifier_with_nightlight(Some(!on));
+            device.http_device_info.as_mut().unwrap().device_type = DeviceType::Light;
+            device.set_nightlight_state(NotifyHumidifierNightlightParams {
+                on: !on,
+                ..Default::default()
+            });
+            let mut status = status_with_mode(None);
+            status.on = on;
+            device.set_iot_device_status(status);
+            assert_eq!(
+                device.compute_iot_device_state().unwrap().light_on,
+                Some(on)
+            );
+        }
+    }
+
+    #[test]
+    fn appliance_master_power_off_preserves_scene_while_nightlight_is_on() {
+        let mut device = purifier_with_nightlight(Some(true));
+        device.set_active_scene(Some("Aurora"));
+        let mut status = status_with_mode(None);
+        status.on = false;
+        device.set_iot_device_status(status);
+        assert_eq!(device.active_scene_name(), Some("Aurora"));
+        assert_eq!(
+            device.compute_iot_device_state().unwrap().light_on,
+            Some(true)
+        );
+
+        let mut platform = device.http_device_state.clone().unwrap();
+        platform.capabilities[0].state = serde_json::json!({"value": 0});
+        device.set_http_device_state(platform);
+        assert_eq!(device.active_scene_name(), None);
+    }
+
     #[test]
     fn name_compute() {
         let device = Device::new("H6000", "AA:BB:CC:DD:EE:FF:42:2A");
         assert_eq!(device.name(), "H6000_422A");
 
-        let device = Device::new("H6127", "cef142b0b354995f");
-        assert_eq!(device.name(), "H6127_995F");
+        let device = Device::new("H6127", "aabbccddeeff001a");
+        assert_eq!(device.name(), "H6127_001A");
 
         let device = Device::new("H6127", "ce");
         assert_eq!(device.name(), "H6127_CE");
@@ -760,6 +1137,30 @@ mod test {
         assert_eq!(device.active_scene_name(), Some("Aurora"));
         device.set_active_scene(None);
         assert_eq!(device.active_scene_name(), None);
+    }
+
+    /// Govee reports nothing for the video mode, so the bridge's own latch is
+    /// the state: unknown until used, and any colour or scene write leaves it.
+    #[test]
+    fn video_mode_latch_is_cleared_by_a_colour_or_scene_write() {
+        let mut device = Device::new("H605C", "AA:BB:CC:DD:EE:FF:42:2A");
+        assert_eq!(device.video_mode(), None);
+
+        device.set_video_mode(true);
+        assert_eq!(device.video_mode(), Some(true));
+
+        device.set_active_scene(Some("Aurora"));
+        assert_eq!(device.video_mode(), Some(false));
+
+        // Leaving video mode explicitly records "off", and a scene write while
+        // the mode is already off or unknown does not invent a state.
+        device.set_video_mode(false);
+        device.set_active_scene(None);
+        assert_eq!(device.video_mode(), Some(false));
+
+        let mut fresh = Device::new("H605C", "AA:BB:CC:DD:EE:FF:42:2B");
+        fresh.set_active_scene(None);
+        assert_eq!(fresh.video_mode(), None);
     }
 
     /// Regression guard for the self-clear-on-animation bug: a status poll reporting a

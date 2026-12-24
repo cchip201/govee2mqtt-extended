@@ -1,11 +1,15 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::command_routes::{instantiate_route, SWITCH_COMMAND_ROUTE};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
 use crate::platform_api::DeviceCapability;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{
     availability_topic, camel_case_to_space_separated, switch_instance_state_topic, topic_safe_id,
     HassClient,
 };
+use crate::service::quirks::dream_view_over_ptreal;
 use crate::service::state::StateHandle;
 use async_trait::async_trait;
 use serde::Serialize;
@@ -15,7 +19,7 @@ use serde_json::json;
 pub struct SwitchConfig {
     #[serde(flatten)]
     pub base: EntityConfig,
-    pub command_topic: String,
+    pub command_topic: crate::hass_mqtt::command_routes::CommandTopic,
     pub state_topic: String,
 }
 
@@ -24,18 +28,14 @@ impl SwitchConfig {
         device: &ServiceDevice,
         instance: &DeviceCapability,
     ) -> anyhow::Result<Self> {
-        let command_topic = format!(
-            "gv2mqtt/switch/{id}/command/{inst}",
-            id = topic_safe_id(device),
-            inst = instance.instance
-        );
+        let id = topic_safe_id(device);
+        let command_topic = instantiate_route(
+            SWITCH_COMMAND_ROUTE,
+            &[("id", &id), ("instance", &instance.instance)],
+        )?;
         let state_topic = switch_instance_state_topic(device, &instance.instance);
         let availability_topic = availability_topic();
-        let unique_id = format!(
-            "gv2mqtt-{id}-{inst}",
-            id = topic_safe_id(device),
-            inst = instance.instance
-        );
+        let unique_id = format!("gv2mqtt-{id}-{inst}", inst = instance.instance);
 
         Ok(Self {
             base: EntityConfig {
@@ -55,6 +55,21 @@ impl SwitchConfig {
 
     pub async fn publish(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         publish_entity_config("switch", state, client, &self.base, self).await
+    }
+}
+
+/// What Home Assistant's MQTT switch reads as "unknown" on its state topic.
+const SWITCH_RESET_PAYLOAD: &str = "None";
+
+/// The state payload for the Dream View Toggle: the bridge's own latch, or
+/// the reset payload while it has none. State messages are not retained, so
+/// without the reset a bridge restart would leave Home Assistant showing the
+/// state it remembers from before, which nothing has verified.
+fn dream_view_toggle_payload(video_mode: Option<bool>) -> &'static str {
+    match video_mode {
+        Some(true) => "ON",
+        Some(false) => "OFF",
+        None => SWITCH_RESET_PAYLOAD,
     }
 }
 
@@ -83,6 +98,10 @@ impl CapabilitySwitch {
 
 #[async_trait]
 impl EntityInstance for CapabilitySwitch {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("switch", &self.switch.base, &self.switch)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.switch.publish(state, client).await
     }
@@ -108,15 +127,18 @@ impl EntityInstance for CapabilitySwitch {
             return Ok(());
         }
 
-        if self.instance_name == "dreamViewToggle" {
+        if self.instance_name == "dreamViewToggle" && dream_view_over_ptreal(&device.sku) {
             // Govee reports nothing for this toggle (empty Platform state,
             // unchanged IoT colour and mode), so the bridge's own latch from
             // the ptReal video-mode path is the state; unknown until used.
-            if let Some(on) = device.video_mode() {
-                client
-                    .publish(&self.switch.state_topic, if on { "ON" } else { "OFF" })
-                    .await?;
-            }
+            // Models that keep the cloud call fall through to the state the
+            // Platform API reports.
+            client
+                .publish(
+                    &self.switch.state_topic,
+                    dream_view_toggle_payload(device.video_mode()),
+                )
+                .await?;
             return Ok(());
         }
 
@@ -154,5 +176,70 @@ impl EntityInstance for CapabilitySwitch {
             instance = self.instance_name
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::platform_api::DeviceCapabilityKind;
+
+    // H9999 is deliberately absent from the quirk table (see
+    // hass_mqtt::enumerator's tests), so this fixture exercises only the
+    // route-substitution logic, not quirk-derived behavior.
+    const DEVICE_ID: &str = "AA:BB:CC:DD:EE:FF:11:22";
+    const SKU: &str = "H9999";
+
+    fn test_device() -> ServiceDevice {
+        ServiceDevice::new(SKU, DEVICE_ID)
+    }
+
+    fn power_switch_capability() -> DeviceCapability {
+        DeviceCapability {
+            kind: DeviceCapabilityKind::Toggle,
+            instance: "powerSwitch".to_string(),
+            parameters: None,
+            alarm_type: None,
+            event_state: None,
+        }
+    }
+
+    /// `hass.rs` only subscribes to `SWITCH_COMMAND_ROUTE`. If the segment
+    /// order or param names here ever drift from that registered pattern,
+    /// Home Assistant renders a working-looking switch that writes to a
+    /// topic the bridge's router never reads.
+    #[tokio::test]
+    async fn for_device_command_topic_matches_the_switch_route() {
+        let device = test_device();
+        let instance = power_switch_capability();
+        let switch = SwitchConfig::for_device(&device, &instance)
+            .await
+            .expect("a well-formed capability must build a switch");
+
+        let id = topic_safe_id(&device);
+        let expected = format!(
+            "gv2mqtt/switch/{id}/command/{inst}",
+            inst = instance.instance
+        );
+        assert_eq!(switch.command_topic.as_str(), expected);
+    }
+
+    /// A malformed Platform API response (empty instance name) must fail
+    /// loud through `instantiate_route`'s `ensure!` rather than silently
+    /// advertise `.../command/` with a missing trailing segment that no
+    /// registered route pattern matches.
+    #[tokio::test]
+    async fn for_device_rejects_an_empty_instance_name() {
+        let device = test_device();
+        let mut instance = power_switch_capability();
+        instance.instance = String::new();
+
+        let error = SwitchConfig::for_device(&device, &instance)
+            .await
+            .expect_err("an empty instance name must not be advertised");
+        assert!(
+            error.to_string().contains("empty parameter 'instance'"),
+            "unexpected error: {error:#}"
+        );
     }
 }

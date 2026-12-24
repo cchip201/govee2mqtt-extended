@@ -1,5 +1,11 @@
 use crate::hass_mqtt::base::{Device, EntityConfig, Origin};
-use crate::hass_mqtt::instance::{publish_entity_config, EntityInstance};
+use crate::hass_mqtt::command_routes::{
+    instantiate_route, MUSIC_SENSITIVITY_COMMAND_ROUTE, NUMBER_COMMAND_ROUTE,
+};
+use crate::hass_mqtt::instance::{
+    discovery_config, publish_entity_config, DiscoveryConfig, EntityInstance,
+};
+use crate::hass_mqtt::work_mode::ParsedWorkMode;
 use crate::service::device::Device as ServiceDevice;
 use crate::service::hass::{
     availability_topic, topic_safe_id, topic_safe_string, HassClient, IdParameter,
@@ -13,8 +19,6 @@ use serde_json::Value as JsonValue;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub const MUSIC_SENSITIVITY_COMMAND_ROUTE: &str = "gv2mqtt/:id/set-music-sensitivity";
-pub const MUSIC_SENSITIVITY_CLEAR_ROUTE: &str = "gv2mqtt/:id/clear-music-sensitivity";
 const MUSIC_SENSITIVITY_RESET_PAYLOAD: &str = "None";
 
 #[derive(Serialize, Clone, Debug)]
@@ -22,7 +26,7 @@ pub struct NumberConfig {
     #[serde(flatten)]
     pub base: EntityConfig,
 
-    pub command_topic: String,
+    pub command_topic: crate::hass_mqtt::command_routes::CommandTopic,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_topic: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,30 +73,30 @@ impl WorkModeNumber {
         mode_name: &str,
         work_mode: JsonValue,
         range: Option<Range<i64>>,
-    ) -> Self {
-        let command_topic = format!(
-            "gv2mqtt/number/{id}/command/{mode}/{mode_num}",
-            id = topic_safe_id(device),
-            mode = topic_safe_string(mode_name),
-            mode_num = work_mode
-                .as_i64()
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "work-mode-was-not-int".to_string()),
+    ) -> anyhow::Result<Self> {
+        let range = range.ok_or_else(|| anyhow!("work-mode number has no numeric bounds"))?;
+        anyhow::ensure!(range.start < range.end, "work-mode number has empty bounds");
+        anyhow::ensure!(
+            (range.start as f32) as i128 == i128::from(range.start)
+                && ((range.end - 1) as f32) as i128 == i128::from(range.end - 1),
+            "work-mode number bounds cannot be represented exactly"
         );
-        let state_topic = format!(
-            "gv2mqtt/number/{id}/state/{mode}",
-            id = topic_safe_id(device),
-            mode = topic_safe_string(mode_name)
-        );
+        let id = topic_safe_id(device);
+        let mode = topic_safe_string(mode_name);
+        let mode_num = work_mode
+            .as_i64()
+            .ok_or_else(|| anyhow!("work-mode number has a non-integer mode"))?
+            .to_string();
+        let command_topic = instantiate_route(
+            NUMBER_COMMAND_ROUTE,
+            &[("id", &id), ("mode_name", &mode), ("work_mode", &mode_num)],
+        )?;
+        let state_topic = format!("gv2mqtt/number/{id}/state/{mode}");
 
         let availability_topic = availability_topic();
-        let unique_id = format!(
-            "gv2mqtt-{id}-{mode}-number",
-            id = topic_safe_id(device),
-            mode = topic_safe_string(mode_name),
-        );
+        let unique_id = format!("gv2mqtt-{id}-{mode}-number");
 
-        Self {
+        Ok(Self {
             number: NumberConfig {
                 base: EntityConfig {
                     availability_topic,
@@ -107,11 +111,8 @@ impl WorkModeNumber {
                 command_topic,
                 state_topic: Some(state_topic),
                 payload_reset: None,
-                min: range.as_ref().map(|r| r.start as f32).or(Some(0.)),
-                max: range
-                    .as_ref()
-                    .map(|r| r.end.saturating_sub(1) as f32)
-                    .or(Some(255.)),
+                min: Some(range.start as f32),
+                max: Some((range.end - 1) as f32),
                 step: 1f32,
                 unit_of_measurement: None,
             },
@@ -119,12 +120,16 @@ impl WorkModeNumber {
             state: state.clone(),
             mode_name: mode_name.to_string(),
             work_mode,
-        }
+        })
     }
 }
 
 #[async_trait]
 impl EntityInstance for WorkModeNumber {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("number", &self.number.base, &self.number)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.number.publish(state, client).await
     }
@@ -186,6 +191,28 @@ pub struct IdAndModeName {
     work_mode: String,
 }
 
+pub(crate) fn validate_work_mode_command(
+    device: &ServiceDevice,
+    mode_name: &str,
+    work_mode: i64,
+    value: i64,
+) -> anyhow::Result<()> {
+    let modes = ParsedWorkMode::with_device(device)?;
+    let mode = modes
+        .modes
+        .values()
+        .find(|mode| {
+            topic_safe_string(&mode.name) == mode_name && mode.value.as_i64() == Some(work_mode)
+        })
+        .ok_or_else(|| anyhow!("unknown work-mode command {mode_name}/{work_mode}"))?;
+    anyhow::ensure!(
+        mode.accepts_value(value),
+        "value {value} is not allowed for work mode {}",
+        mode.name
+    );
+    Ok(())
+}
+
 pub async fn mqtt_number_command(
     Payload(value): Payload<i64>,
     Params(IdAndModeName {
@@ -197,6 +224,10 @@ pub async fn mqtt_number_command(
 ) -> anyhow::Result<()> {
     log::info!("{mode_name} for {id}: {value}");
     let work_mode: i64 = work_mode.parse()?;
+    // Validate before resolving for control, which schedules a follow-up
+    // cloud poll; a refused value should not cost any API requests.
+    let device = state.resolve_device_read_only(&id).await?;
+    validate_work_mode_command(&device, &mode_name, work_mode, value)?;
     let device = state.resolve_device_for_control(&id).await?;
 
     state
@@ -245,12 +276,12 @@ async fn publish_music_sensitivity_value<P: MusicSensitivityPublisher>(
 }
 
 impl MusicSensitivityNumber {
-    pub fn new(device: &ServiceDevice, state: &StateHandle) -> Self {
+    pub fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Self> {
         let id = topic_safe_id(device);
         // Built once: the discovery payload tells HA which topic to subscribe
         // to, and notifications publish through that same config field.
         let state_topic = music_sensitivity_state_topic(device);
-        Self {
+        Ok(Self {
             number: NumberConfig {
                 base: EntityConfig {
                     availability_topic: availability_topic(),
@@ -262,7 +293,7 @@ impl MusicSensitivityNumber {
                     entity_category: Some("config".to_string()),
                     icon: Some("mdi:music-note".to_string()),
                 },
-                command_topic: MUSIC_SENSITIVITY_COMMAND_ROUTE.replacen(":id", &id, 1),
+                command_topic: instantiate_route(MUSIC_SENSITIVITY_COMMAND_ROUTE, &[("id", &id)])?,
                 state_topic: Some(state_topic),
                 payload_reset: Some(MUSIC_SENSITIVITY_RESET_PAYLOAD),
                 min: Some(0.),
@@ -272,7 +303,7 @@ impl MusicSensitivityNumber {
             },
             device_id: device.id.to_string(),
             state: state.clone(),
-        }
+        })
     }
 
     async fn notify_state_with<P: MusicSensitivityPublisher>(
@@ -294,6 +325,10 @@ impl MusicSensitivityNumber {
 
 #[async_trait]
 impl EntityInstance for MusicSensitivityNumber {
+    fn discovery_config(&self) -> anyhow::Result<DiscoveryConfig> {
+        discovery_config("number", &self.number.base, &self.number)
+    }
+
     async fn publish_config(&self, state: &StateHandle, client: &HassClient) -> anyhow::Result<()> {
         self.number.publish(state, client).await
     }
@@ -485,6 +520,7 @@ pub async fn mqtt_music_sensitivity_command(
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::hass_mqtt::command_routes::MUSIC_SENSITIVITY_CLEAR_ROUTE;
     use crate::service::state::State as ServiceState;
     use std::sync::Arc;
 
@@ -580,6 +616,156 @@ mod test {
         Arc::new(ServiceState::new())
     }
 
+    /// `WorkModeNumber` is the slider shown for work modes that don't
+    /// qualify for preset buttons. It shares `NUMBER_COMMAND_ROUTE` with
+    /// `ButtonConfig::activate_work_mode_preset`, but is built by a
+    /// completely separate constructor with its own chance to drift on
+    /// segment order or param names -- and, unlike the rest of this file,
+    /// had no test at all before this one.
+    #[test]
+    fn work_mode_number_command_topic_matches_the_number_route() {
+        let device = test_device();
+        let id = topic_safe_id(&device);
+
+        let entity = WorkModeNumber::new(
+            &device,
+            &empty_state(),
+            "Gentle".to_string(),
+            "gentleMode",
+            serde_json::json!(2),
+            Some(1..4),
+        )
+        .expect("a well-formed work mode must build");
+
+        assert_eq!(
+            entity.number.command_topic.as_str(),
+            format!("gv2mqtt/number/{id}/command/gentlemode/2")
+        );
+    }
+
+    #[test]
+    fn work_mode_number_rejects_invalid_modes_and_bounds() {
+        let device = test_device();
+        for (mode, bounds) in [
+            (serde_json::json!("not-a-number"), Some(1..4)),
+            (serde_json::json!(1), None),
+            (serde_json::json!(1), Some(4..4)),
+            (serde_json::json!(1), Some(16_777_217..16_777_220)),
+            (serde_json::json!(1), Some((i64::MAX - 1)..i64::MAX)),
+        ] {
+            assert!(WorkModeNumber::new(
+                &device,
+                &empty_state(),
+                "Mode".to_string(),
+                "mode",
+                mode,
+                bounds,
+            )
+            .is_err());
+        }
+    }
+
+    fn work_mode_device(sku: &str) -> ServiceDevice {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            data: Vec<crate::platform_api::HttpDeviceInfo>,
+        }
+        let fixture = if sku == "H7124" {
+            include_str!("../../test-data/purifier-h7124.json")
+        } else {
+            include_str!("../../test-data/list_devices_issue4.json")
+        };
+        let info = serde_json::from_str::<Fixture>(fixture)
+            .unwrap()
+            .data
+            .into_iter()
+            .find(|device| device.sku == sku)
+            .unwrap();
+        let mut device = ServiceDevice::new(sku, DEVICE_ID);
+        device.http_device_info = Some(info);
+        device
+    }
+
+    #[test]
+    fn numeric_discovery_uses_real_work_mode_bounds() {
+        for (sku, name, min, max) in [
+            ("H7124", "gearMode", 1, 3),
+            ("H7111", "FanSpeed", 1, 8),
+            ("H7141", "Auto", 40, 70),
+        ] {
+            let device = work_mode_device(sku);
+            let modes = ParsedWorkMode::with_device(&device).unwrap();
+            let mode = modes.mode_by_name(name).unwrap();
+            let entity = WorkModeNumber::new(
+                &device,
+                &empty_state(),
+                mode.label().to_string(),
+                name,
+                mode.value.clone(),
+                mode.numeric_value_bounds(),
+            )
+            .unwrap();
+            let json = serde_json::to_value(entity.number).unwrap();
+            assert_eq!(json["min"], serde_json::json!(min as f32), "{sku}");
+            assert_eq!(json["max"], serde_json::json!(max as f32), "{sku}");
+            assert_eq!(
+                json["unique_id"],
+                format!(
+                    "gv2mqtt-{}-{}-number",
+                    topic_safe_id(&device),
+                    topic_safe_string(name)
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn number_commands_reject_invalid_values_and_forged_mode_pairs() {
+        let device = work_mode_device("H7124");
+        for value in [1, 2, 3] {
+            assert!(validate_work_mode_command(&device, "gearmode", 1, value).is_ok());
+        }
+        for value in [-1, 0, 4, 255] {
+            assert!(validate_work_mode_command(&device, "gearmode", 1, value).is_err());
+        }
+        assert!(validate_work_mode_command(&device, "sleep", 1, 1).is_err());
+        assert!(validate_work_mode_command(&device, "gearmode", 5, 0).is_err());
+        assert!(validate_work_mode_command(&device, "missing", 1, 1).is_err());
+        assert!(validate_work_mode_command(&device, "sleep", 5, 0).is_ok());
+        assert!(validate_work_mode_command(&device, "sleep", 5, 1).is_err());
+
+        // Heater preset buttons use this same route and retain all gears.
+        let heater = work_mode_device("H7131");
+        for value in [1, 2, 3] {
+            assert!(validate_work_mode_command(&heater, "gearmode", 1, value).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn number_handler_checks_values_before_attempting_delivery() {
+        let state = empty_state();
+        let device = work_mode_device("H7124");
+        state
+            .device_mut(&device.sku, &device.id)
+            .await
+            .http_device_info = device.http_device_info.clone();
+        let error = mqtt_number_command(
+            Payload(0),
+            Params(IdAndModeName {
+                id: DEVICE_ID.to_string(),
+                mode_name: "gearmode".to_string(),
+                work_mode: "1".to_string(),
+            }),
+            State(state),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("value 0 is not allowed"),
+            "{error:#}"
+        );
+    }
+
     async fn state_with_device() -> StateHandle {
         let state = empty_state();
         {
@@ -602,7 +788,8 @@ mod test {
     #[test]
     fn music_sensitivity_entity_is_a_config_percent_slider() {
         let device = test_device();
-        let entity = MusicSensitivityNumber::new(&device, &empty_state());
+        let entity = MusicSensitivityNumber::new(&device, &empty_state())
+            .expect("registered music sensitivity route");
         let cfg = &entity.number;
 
         assert_eq!(
@@ -629,12 +816,14 @@ mod test {
     #[test]
     fn command_and_state_topics_match_the_registered_mqtt_route() {
         let device = test_device();
-        let entity = MusicSensitivityNumber::new(&device, &empty_state());
+        let entity = MusicSensitivityNumber::new(&device, &empty_state())
+            .expect("registered music sensitivity route");
         let id = topic_safe_id(&device);
+        let expected_command_topic = format!("gv2mqtt/{id}/set-music-sensitivity");
 
         assert_eq!(
-            entity.number.command_topic,
-            format!("gv2mqtt/{id}/set-music-sensitivity")
+            entity.number.command_topic.as_str(),
+            expected_command_topic.as_str()
         );
         let expected_state_topic = format!("gv2mqtt/{id}/notify-music-sensitivity");
         assert_eq!(
@@ -642,7 +831,7 @@ mod test {
             Some(expected_state_topic.as_str())
         );
 
-        let route = entity.number.command_topic.replacen(&id, ":id", 1);
+        let route = entity.number.command_topic.as_str().replacen(&id, ":id", 1);
         assert_eq!(route, MUSIC_SENSITIVITY_COMMAND_ROUTE);
     }
 
@@ -650,7 +839,8 @@ mod test {
     #[test]
     fn music_sensitivity_discovery_payload_carries_the_slider_bounds() {
         let device = test_device();
-        let entity = MusicSensitivityNumber::new(&device, &empty_state());
+        let entity = MusicSensitivityNumber::new(&device, &empty_state())
+            .expect("registered music sensitivity route");
         let json = serde_json::to_value(&entity.number).unwrap();
 
         assert_eq!(json["min"], 0.0);
@@ -757,14 +947,16 @@ mod test {
     fn clear_button_topic_matches_the_registered_route() {
         let device = test_device();
         let button =
-            crate::hass_mqtt::button::ButtonConfig::clear_music_sensitivity_for_device(&device);
+            crate::hass_mqtt::button::ButtonConfig::clear_music_sensitivity_for_device(&device)
+                .expect("registered clear sensitivity route");
         let id = topic_safe_id(&device);
+        let expected_command_topic = format!("gv2mqtt/{id}/clear-music-sensitivity");
         assert_eq!(
-            button.command_topic,
-            format!("gv2mqtt/{id}/clear-music-sensitivity")
+            button.command_topic.as_str(),
+            expected_command_topic.as_str()
         );
         assert_eq!(
-            button.command_topic.replacen(&id, ":id", 1),
+            button.command_topic.as_str().replacen(&id, ":id", 1),
             MUSIC_SENSITIVITY_CLEAR_ROUTE
         );
     }
@@ -798,7 +990,8 @@ mod test {
     #[tokio::test]
     async fn sensitivity_state_echo_has_the_exact_topic_and_payload() {
         let state = state_with_device().await;
-        let entity = MusicSensitivityNumber::new(&test_device(), &state);
+        let entity = MusicSensitivityNumber::new(&test_device(), &state)
+            .expect("registered music sensitivity route");
         let publisher = CapturingPublisher::default();
 
         entity
@@ -843,7 +1036,8 @@ mod test {
     async fn stale_notify_cannot_publish_after_a_newer_slider_echo() {
         let state = state_with_device().await;
         let device = stored_sensitivity(&state).await;
-        let entity = MusicSensitivityNumber::new(&device, &state);
+        let entity = MusicSensitivityNumber::new(&device, &state)
+            .expect("registered music sensitivity route");
         let (publisher, first_started, release_first) = BlockingFirstPublisher::new();
         let publisher = Arc::new(publisher);
 
@@ -971,7 +1165,8 @@ mod test {
     #[tokio::test]
     async fn unset_sensitivity_reset_propagates_publish_failures() {
         let state = state_with_device().await;
-        let entity = MusicSensitivityNumber::new(&test_device(), &state);
+        let entity = MusicSensitivityNumber::new(&test_device(), &state)
+            .expect("registered music sensitivity route");
 
         let error = entity
             .notify_state_with(&FailingPublisher)
@@ -987,7 +1182,8 @@ mod test {
             .device_mut(SKU, DEVICE_ID)
             .await
             .set_music_sensitivity(60);
-        let entity = MusicSensitivityNumber::new(&test_device(), &state);
+        let entity = MusicSensitivityNumber::new(&test_device(), &state)
+            .expect("registered music sensitivity route");
 
         let error = entity
             .notify_state_with(&FailingPublisher)
